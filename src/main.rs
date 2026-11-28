@@ -16,22 +16,15 @@ use grammers_session::types::PeerId;
 use grammers_session::updates::UpdatesLike;
 use mxbot_common::{
     config::{MatrixConfig, SecurityConfig},
-    format::html_escape,
+    format::{html_escape, Message},
     matrix_sdk::Error as MatrixError,
     matrix_sdk::{
-        attachment::{
-            AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo,
-            BaseVideoInfo,
-        },
         deserialized_responses::EncryptionInfo,
-        ruma::{
-            events::room::message::{OriginalSyncRoomMessageEvent, RoomMessageEventContent},
-            UInt,
-        },
-        Room, RoomState,
+        ruma::events::room::message::OriginalSyncRoomMessageEvent, Room, RoomState,
     },
+    media,
     retry::Backoff,
-    send::{classify_error, send_with_retry},
+    send::{self, classify_error, SendKey},
     supervise::{supervise_ticking, Alive},
     Bot,
 };
@@ -204,6 +197,12 @@ fn format_message(
         }
     };
     Some((plain, html))
+}
+
+/// The text of a Telegram message as a Matrix message: Telegram's formatting as HTML, the text
+/// itself escaped; it notifies nobody.
+fn text_message(text: &str, entities: Option<&Vec<tl::enums::MessageEntity>>) -> Option<Message> {
+    format_message(text, entities).map(|(plain, html)| Message::html(plain, html))
 }
 
 // ── Reliability helpers ──────────────────────────────────────────────────────
@@ -408,27 +407,12 @@ impl PreparedMedia {
         }
     }
 
-    /// The attachment info (not `Clone`, so built per send).
-    fn info(&self) -> AttachmentInfo {
-        let size = UInt::new(self.bytes.len() as u64);
-        let known = |v: u32| (v > 0).then(|| UInt::from(v));
-        match self.mime.type_() {
-            mime::IMAGE => AttachmentInfo::Image(BaseImageInfo {
-                width: known(self.width),
-                height: known(self.height),
-                size,
-                ..Default::default()
-            }),
-            mime::AUDIO => AttachmentInfo::Audio(BaseAudioInfo {
-                size,
-                ..Default::default()
-            }),
-            mime::VIDEO => AttachmentInfo::Video(BaseVideoInfo {
-                size,
-                ..Default::default()
-            }),
-            _ => AttachmentInfo::File(BaseFileInfo { size }),
-        }
+    /// The file to send: images with their pixel size, audio and video played in the
+    /// timeline (as the SDK's `send_attachment` sent them), the file name as body.
+    fn attachment(&self) -> media::Attachment {
+        media::Attachment::new(self.filename.clone(), self.mime.clone(), self.bytes.clone())
+            .dimensions(self.width, self.height)
+            .playable()
     }
 }
 
@@ -494,9 +478,12 @@ async fn download_media(tg: &TgClient, media: &Media, tg_msg_id: i32) -> Option<
 }
 
 /// One Telegram message, ready to send: media (above, as in Telegram) and text / caption.
+/// One key for the message: each part's transaction ID in a room stays the same through the
+/// delivery rounds, so a round after a lost answer posts nothing twice.
 struct Outgoing {
-    media: Option<PreparedMedia>,
-    text: Option<RoomMessageEventContent>,
+    media: Option<Message>,
+    text: Option<Message>,
+    key: SendKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -518,19 +505,18 @@ impl Outgoing {
     }
 
     async fn send(&self, room: &Room, part: Part) -> Result<(), MatrixError> {
-        match (part, &self.media, &self.text) {
-            (Part::Media, Some(media), _) => room
-                .send_attachment(
-                    &media.filename,
-                    &media.mime,
-                    media.bytes.clone(),
-                    AttachmentConfig::new().info(media.info()),
-                )
-                .await
-                .map(|_| ()),
-            (Part::Text, _, Some(text)) => send_with_retry(room, text.clone()).await.map(|_| ()),
-            _ => Ok(()),
-        }
+        let message = match part {
+            Part::Media => &self.media,
+            Part::Text => &self.text,
+        };
+        let Some(message) = message else {
+            return Ok(());
+        };
+        let key = self.key.part(match part {
+            Part::Media => "media",
+            Part::Text => "text",
+        });
+        send::post(room, message, &key).await.map(|_| ())
     }
 }
 
@@ -555,9 +541,12 @@ async fn forward_message(tg: &TgClient, matrix: &Bot, msg: &TgMessage) {
         Some(media) => download_media(tg, &media, msg_id).await,
         None => None,
     };
-    let text = format_message(msg.text(), msg.fmt_entities())
-        .map(|(plain, html)| RoomMessageEventContent::text_html(plain, html));
-    let outgoing = Outgoing { media, text };
+    let outgoing = Outgoing {
+        // uploaded once per kind (plain, encrypted) for all rooms
+        media: media.map(|media| Message::file(Arc::new(media.attachment()))),
+        text: text_message(msg.text(), msg.fmt_entities()),
+        key: SendKey::fresh(),
+    };
     let parts = outgoing.parts();
     if parts.is_empty() {
         return;
@@ -1075,16 +1064,30 @@ mod tests {
 
     #[test]
     fn media_info_matches_the_mime_type() {
+        // as `send_attachment` with `info()` sent them (the same event but for `m.mentions`:
+        // mxbot-common's `a_file_message_is_what_the_sdks_send_attachment_sent`)
+        use mxbot_common::matrix_sdk::ruma::{events::room::MediaSource, OwnedMxcUri};
+        let source = || MediaSource::Plain(OwnedMxcUri::from("mxc://example.org/m"));
+        let sent = |media: PreparedMedia| {
+            Message::file(Arc::new(media.attachment())).to_json(Some(source()))
+        };
         let png = PreparedMedia::new("a.png".into(), mime::IMAGE_PNG, vec![1, 2, 3]);
-        match png.info() {
-            AttachmentInfo::Image(info) => {
-                assert_eq!(info.size, UInt::new(3));
-                assert_eq!(info.width, None, "undecodable image: size unknown");
-            }
-            _ => panic!("expected image info"),
-        }
+        assert_eq!(
+            sent(png),
+            serde_json::json!({"msgtype": "m.image", "body": "a.png", "url": "mxc://example.org/m",
+                               "info": {"mimetype": "image/png", "size": 3}, "m.mentions": {}}),
+            "undecodable image: size unknown"
+        );
+        let ogg = PreparedMedia::new("v.ogg".into(), "audio/ogg".parse().unwrap(), vec![0; 4]);
+        assert_eq!(sent(ogg)["msgtype"], "m.audio");
+        let mp4 = PreparedMedia::new("c.mp4".into(), "video/mp4".parse().unwrap(), vec![0; 4]);
+        assert_eq!(sent(mp4)["msgtype"], "m.video");
         let pdf = PreparedMedia::new("a.pdf".into(), mime::APPLICATION_PDF, vec![0; 10]);
-        assert!(matches!(pdf.info(), AttachmentInfo::File(_)));
+        assert_eq!(
+            sent(pdf),
+            serde_json::json!({"msgtype": "m.file", "body": "a.pdf", "url": "mxc://example.org/m",
+                               "info": {"mimetype": "application/pdf", "size": 10}, "m.mentions": {}})
+        );
     }
 
     #[test]
@@ -1100,5 +1103,44 @@ mod tests {
     #[test]
     fn format_message_returns_none_for_empty_text() {
         assert!(format_message("", None).is_none());
+    }
+
+    // serde_json as ruma re-exports it (no dependency of this crate)
+    use mxbot_common::matrix_sdk::ruma::exports::serde_json;
+
+    /// What the text part of a Telegram message sends.
+    fn sent_text(text: &str, entities: &[tl::enums::MessageEntity]) -> serde_json::Value {
+        let entities = entities.to_vec();
+        text_message(text, Some(&entities)).unwrap().to_json(None)
+    }
+
+    #[test]
+    fn what_the_text_of_a_message_sends() {
+        assert_eq!(
+            sent_text("Hallo <alle>\nzwei", &[]),
+            serde_json::json!({"msgtype": "m.text", "body": "Hallo <alle>\nzwei",
+                               "format": "org.matrix.custom.html",
+                               "formatted_body": "Hallo &lt;alle&gt;<br>zwei",
+                               "m.mentions": {}})
+        );
+        assert_eq!(
+            sent_text("bold text", &[bold(0, 4)]),
+            serde_json::json!({"msgtype": "m.text", "body": "bold text",
+                               "format": "org.matrix.custom.html",
+                               "formatted_body": "<strong>bold</strong> text",
+                               "m.mentions": {}})
+        );
+    }
+
+    #[test]
+    fn a_messages_text_is_shown_as_it_is_and_mentions_nobody() {
+        let text = "@eve:example.org **now** [click](https://evil.example) <b>x</b>";
+        let sent = sent_text(text, &[]);
+        assert_eq!(sent["body"], text);
+        assert_eq!(
+            sent["formatted_body"],
+            "@eve:example.org **now** [click](https://evil.example) &lt;b&gt;x&lt;/b&gt;"
+        );
+        assert_eq!(sent["m.mentions"], serde_json::json!({}));
     }
 }
