@@ -655,17 +655,7 @@ async fn main() -> Result<()> {
         .await?;
 
     // Room messages: only the shared admin console applies here.
-    matrix.client.add_event_handler({
-        let admin = matrix.admin.clone();
-        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
-            let admin = admin.clone();
-            async move {
-                if room.state() == RoomState::Joined {
-                    admin.handle(&room, &ev, encryption.as_ref()).await;
-                }
-            }
-        }
-    });
+    install_console(&matrix);
 
     // Do an initial sync so the bot knows which rooms it has joined (also
     // joins invites received while offline), then spawn continuous sync.
@@ -897,6 +887,24 @@ async fn run_telegram_bridge(
         }
     }
 }
+
+/// What the bot receives: only the shared admin console.
+fn install_console(matrix: &Bot) {
+    matrix.client.add_event_handler({
+        let admin = matrix.admin.clone();
+        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
+            let admin = admin.clone();
+            async move {
+                if room.state() == RoomState::Joined {
+                    admin.handle(&room, &ev, encryption.as_ref()).await;
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod inbound_tests;
 
 #[cfg(test)]
 mod tests {
