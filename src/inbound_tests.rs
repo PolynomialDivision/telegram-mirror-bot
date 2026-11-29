@@ -5,7 +5,7 @@ use mxbot_common::{
     matrix_sdk::ruma::{
         event_id, events::AnySyncTimelineEvent, serde::Raw, RoomId, TransactionId, UserId,
     },
-    testing::{events, security, sync_timeline, Homeserver},
+    testing::{deliver, events, security, Homeserver},
 };
 
 const CHANNEL: &str = "!channel:example.org";
@@ -16,6 +16,7 @@ const ALICE: &str = "@alice:example.org";
 struct Mirror {
     server: Homeserver,
     bot: Bot,
+    inbound: mxbot_common::dispatch::Inbound,
     store: PathBuf,
 }
 
@@ -47,21 +48,26 @@ async fn mirror_bot() -> Mirror {
         .admin_dm(&bot, room(ADMIN_DM), &UserId::parse(ADMIN).unwrap())
         .await;
     server.accept_sends().await;
-    install_console(&bot);
-    Mirror { server, bot, store }
+    let inbound = inbound(&bot).start().await.unwrap();
+    Mirror {
+        server,
+        bot,
+        inbound,
+        store,
+    }
 }
 
 impl Mirror {
     /// `events` in `room`, one sync, handled.
     async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
-        sync_timeline(
+        deliver(
             self.server.server(),
             &self.bot.client,
+            &self.inbound,
             room(room_id),
             events,
         )
         .await;
-        self.server.settle().await;
     }
 
     /// What the bot sent, as (room, first line), in order.
@@ -142,4 +148,18 @@ async fn only_the_console_answers() {
             (ADMIN_DM.to_owned(), "🤖 test-bot 0.0.0".to_owned()),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_console_command_the_server_sends_twice_is_answered_once() {
+    let mirror = mirror_bot().await;
+    let asked = || {
+        from(ADMIN_DM, ADMIN)
+            .text_msg("!admin status")
+            .event_id(event_id!("$asked"))
+            .into_raw_sync()
+    };
+    mirror.deliver(ADMIN_DM, vec![asked()]).await;
+    mirror.deliver(ADMIN_DM, vec![asked()]).await;
+    assert_eq!(mirror.sent().await.len(), 1);
 }

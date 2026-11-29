@@ -16,12 +16,9 @@ use grammers_session::types::PeerId;
 use grammers_session::updates::UpdatesLike;
 use mxbot_common::{
     config::{MatrixConfig, SecurityConfig},
+    dispatch::InboundBuilder,
     format::{html_escape, Message},
-    matrix_sdk::{
-        deserialized_responses::EncryptionInfo,
-        ruma::{events::room::message::OriginalSyncRoomMessageEvent, OwnedRoomId},
-        Client, Room, RoomState,
-    },
+    matrix_sdk::{ruma::OwnedRoomId, Client},
     media,
     outbox::{json::JsonStore, Outbox, Outgoing},
     retry::Backoff,
@@ -590,6 +587,7 @@ async fn deliver_forever(outbox: Outbox<JsonStore>, client: Client) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    mxbot_common::health::check_if_asked();
     mxbot_common::logging::init("telegram_mirror_bot");
 
     let config: Config =
@@ -655,7 +653,7 @@ async fn main() -> Result<()> {
         .await?;
 
     // Room messages: only the shared admin console applies here.
-    install_console(&matrix);
+    let inbound = inbound(&matrix).start().await?;
 
     // Do an initial sync so the bot knows which rooms it has joined (also
     // joins invites received while offline), then spawn continuous sync.
@@ -698,7 +696,11 @@ async fn main() -> Result<()> {
     });
 
     tokio::select! {
-        () = mxbot_common::sync::shutdown_signal() => Ok(()),
+        () = mxbot_common::sync::shutdown_signal() => {
+            // a console answer under way is finished, as Bot::run does
+            inbound.drain(mxbot_common::sync::STOP_GRACE).await;
+            Ok(())
+        }
         res = matrix_sync_handle => {
             match res {
                 Ok(()) => Err(anyhow::anyhow!("Matrix sync task exited unexpectedly")),
@@ -888,19 +890,9 @@ async fn run_telegram_bridge(
     }
 }
 
-/// What the bot receives: only the shared admin console.
-fn install_console(matrix: &Bot) {
-    matrix.client.add_event_handler({
-        let admin = matrix.admin.clone();
-        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
-            let admin = admin.clone();
-            async move {
-                if room.state() == RoomState::Joined {
-                    admin.handle(&room, &ev, encryption.as_ref()).await;
-                }
-            }
-        }
-    });
+/// What the bot receives: only the shared admin console, which runs in the pipeline.
+fn inbound(matrix: &Bot) -> InboundBuilder {
+    matrix.inbound()
 }
 
 #[cfg(test)]
