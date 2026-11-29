@@ -25,5 +25,9 @@ tracing = "0.1"
 
 # A panic anywhere ends the bot and Docker restarts it, as a supervised task
 # that ends does (mxbot_common::supervise).
+[dev-dependencies]
+# The mock homeserver (mxbot_common::testing) for the outbox tests.
+mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["testing"] }
+
 [profile.release]
 panic = "abort"

@@ -17,15 +17,15 @@ use grammers_session::updates::UpdatesLike;
 use mxbot_common::{
     config::{MatrixConfig, SecurityConfig},
     format::{html_escape, Message},
-    matrix_sdk::Error as MatrixError,
     matrix_sdk::{
         deserialized_responses::EncryptionInfo,
-        ruma::events::room::message::OriginalSyncRoomMessageEvent, Room, RoomState,
+        ruma::{events::room::message::OriginalSyncRoomMessageEvent, OwnedRoomId},
+        Client, Room, RoomState,
     },
     media,
+    outbox::{json::JsonStore, Outbox, Outgoing},
     retry::Backoff,
-    send::{self, classify_error, SendKey},
-    supervise::{supervise_ticking, Alive},
+    supervise::{report, supervise, supervise_ticking, Alive},
     Bot,
 };
 use serde::Deserialize;
@@ -304,6 +304,7 @@ async fn backfill(
     tg: &TgClient,
     channel_peer: &grammers_client::peer::Peer,
     matrix: &Bot,
+    outbox: &Outbox<JsonStore>,
     last_id: i32,
     history_limit: usize,
     last_id_path: &std::path::Path,
@@ -347,7 +348,7 @@ async fn backfill(
     // Reverse: send oldest first
     batch.reverse();
     for msg in &batch {
-        forward_message(tg, matrix, msg).await;
+        forward_message(tg, matrix, outbox, msg).await;
         write_last_id(last_id_path, msg.id()).await;
     }
 
@@ -363,19 +364,13 @@ async fn backfill(
 /// reject uploads well below this anyway.
 const MAX_MEDIA_BYTES: usize = 100 * 1024 * 1024;
 
-/// Waits between delivery rounds for the parts of a message that still failed transiently
-/// (each text send has its own short retries first): about eight minutes of homeserver
-/// trouble are bridged before a message is given up. Telegram updates queue meanwhile.
-const DELIVERY_RETRY_DELAYS: [Duration; 4] = [
-    Duration::from_secs(30),
-    Duration::from_secs(60),
-    Duration::from_secs(120),
-    Duration::from_secs(300),
-];
+/// How often the outbox is looked at without a new message (a part waiting for the
+/// homeserver, or for a room).
+const OUTBOX_CHECK: Duration = Duration::from_secs(30);
 
 /// The Telegram side must be listening (or forwarding) at least once in this time, else
 /// the heartbeat stops. Generous: a reconnect backs off up to two minutes, one message's
-/// delivery rounds take about eight, and a backfill or a FLOOD_WAIT can take a while.
+/// backfill or a FLOOD_WAIT can take a while.
 const TELEGRAM_ALIVE_WITHIN: Duration = Duration::from_secs(30 * 60);
 
 /// How often the Telegram side ticks while it waits for the next update.
@@ -477,47 +472,29 @@ async fn download_media(tg: &TgClient, media: &Media, tg_msg_id: i32) -> Option<
     (!bytes.is_empty()).then(|| PreparedMedia::new(filename, mime, bytes))
 }
 
-/// One Telegram message, ready to send: media (above, as in Telegram) and text / caption.
-/// One key for the message: each part's transaction ID in a room stays the same through the
-/// delivery rounds, so a round after a lost answer posts nothing twice.
-struct Outgoing {
-    media: Option<Message>,
-    text: Option<Message>,
-    key: SendKey,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Part {
-    Media,
-    Text,
-}
-
-impl Outgoing {
-    fn parts(&self) -> Vec<Part> {
-        let mut parts = Vec::new();
-        if self.media.is_some() {
-            parts.push(Part::Media);
+/// The outbox rows of Telegram message `msg_id` for `rooms`: in each room its media (above,
+/// as in Telegram), then its text or caption. One dedup key per message, part and room: the
+/// same message queued again (a backfill after a restart repeats what was queued before the
+/// last ID was written) posts nothing twice.
+fn message_rows(
+    msg_id: i32,
+    media: Option<&Message>,
+    text: Option<&Message>,
+    rooms: &[OwnedRoomId],
+) -> Vec<Outgoing> {
+    let mut rows = Vec::new();
+    for room in rooms {
+        for (part, message) in [("media", media), ("text", text)] {
+            if let Some(message) = message {
+                rows.push(Outgoing::new(
+                    format!("tg:{msg_id}:{part}:{room}"),
+                    room,
+                    message,
+                ));
+            }
         }
-        if self.text.is_some() {
-            parts.push(Part::Text);
-        }
-        parts
     }
-
-    async fn send(&self, room: &Room, part: Part) -> Result<(), MatrixError> {
-        let message = match part {
-            Part::Media => &self.media,
-            Part::Text => &self.text,
-        };
-        let Some(message) = message else {
-            return Ok(());
-        };
-        let key = self.key.part(match part {
-            Part::Media => "media",
-            Part::Text => "text",
-        });
-        send::post(room, message, &key).await.map(|_| ())
-    }
+    rows
 }
 
 /// Extract pixel dimensions from image bytes without full decode.
@@ -532,26 +509,27 @@ fn media_dimensions(data: &[u8]) -> (u32, u32) {
         .unwrap_or((0, 0))
 }
 
-/// Forward one Telegram message (text and/or media) to all broadcast rooms. Parts that
-/// failed transiently are sent again in later rounds ([`DELIVERY_RETRY_DELAYS`]), so a
-/// homeserver restart loses nothing; a part retried late may arrive below a newer one.
-async fn forward_message(tg: &TgClient, matrix: &Bot, msg: &TgMessage) {
+/// Forward one Telegram message (text and/or media) to all broadcast rooms: into the
+/// outbox, which posts it (`deliver_forever`) and keeps it on disk until then, so a homeserver
+/// that is away, or a restart, loses nothing. A part that waits holds the parts behind it in
+/// its room only.
+async fn forward_message(tg: &TgClient, matrix: &Bot, outbox: &Outbox<JsonStore>, msg: &TgMessage) {
     let msg_id = msg.id();
     let media = match msg.media() {
         Some(media) => download_media(tg, &media, msg_id).await,
         None => None,
     };
-    let outgoing = Outgoing {
-        // uploaded once per kind (plain, encrypted) for all rooms
-        media: media.map(|media| Message::file(Arc::new(media.attachment()))),
-        text: text_message(msg.text(), msg.fmt_entities()),
-        key: SendKey::fresh(),
-    };
-    let parts = outgoing.parts();
-    if parts.is_empty() {
+    // uploaded when its row goes out, once per kind (plain, encrypted) within a round
+    let media = media.map(|media| Message::file(Arc::new(media.attachment())));
+    let text = text_message(msg.text(), msg.fmt_entities());
+    if media.is_none() && text.is_none() {
         return;
     }
-    let rooms = matrix.broadcast_rooms();
+    let rooms: Vec<OwnedRoomId> = matrix
+        .broadcast_rooms()
+        .iter()
+        .map(|room| room.room_id().to_owned())
+        .collect();
     if rooms.is_empty() {
         warn!(
             tg_msg_id = msg_id,
@@ -559,47 +537,52 @@ async fn forward_message(tg: &TgClient, matrix: &Bot, msg: &TgMessage) {
         );
         return;
     }
-    let mut pending: Vec<(Room, Part)> = rooms
-        .iter()
-        .flat_map(|room| parts.iter().map(move |part| (room.clone(), *part)))
-        .collect();
-    let mut delays = DELIVERY_RETRY_DELAYS.iter();
-    loop {
-        let mut failed = Vec::new();
-        for (room, part) in pending {
-            if let Err(e) = outgoing.send(&room, part).await {
-                let (retryable, _) = classify_error(&e);
-                error!(
-                    room_id = %room.room_id(),
-                    tg_msg_id = msg_id,
-                    direction = "telegram->matrix",
-                    ?part,
-                    retryable,
-                    "Failed to send: {e}"
-                );
-                if retryable {
-                    failed.push((room, part));
-                }
-            }
-        }
-        if failed.is_empty() {
-            return;
-        }
-        let Some(delay) = delays.next() else {
+    for row in message_rows(msg_id, media.as_ref(), text.as_ref(), &rooms) {
+        if let Err(e) = outbox.enqueue(row).await {
             error!(
                 tg_msg_id = msg_id,
-                failed = failed.len(),
-                "telegram->matrix: giving up, message parts lost in some rooms"
+                "telegram->matrix: could not keep a part to send: {e:#}"
             );
-            return;
-        };
-        warn!(
-            tg_msg_id = msg_id,
-            failed = failed.len(),
-            "telegram->matrix: sending the failed parts again in {delay:?}"
-        );
-        sleep(*delay).await;
-        pending = failed;
+        }
+    }
+}
+
+/// Post what the outbox holds, for as long as the bot runs.
+async fn deliver_forever(outbox: Outbox<JsonStore>, client: Client) {
+    let posts = report("matrix posts");
+    loop {
+        match outbox.deliver(&client).await {
+            Ok(round) => {
+                if !round.sent.is_empty() {
+                    posts.ok();
+                }
+                for row in &round.failed {
+                    error!(
+                        room_id = %row.room,
+                        part = %row.key,
+                        direction = "telegram->matrix",
+                        "Giving up, message part lost in this room: {}",
+                        row.last_error.as_deref().unwrap_or("unknown")
+                    );
+                    posts.failed(format!(
+                        "a message part was given up: {}",
+                        row.last_error.as_deref().unwrap_or("unknown")
+                    ));
+                }
+                if let Some(reason) = round.error {
+                    warn!(
+                        waiting = round.waiting,
+                        "telegram->matrix: parts wait: {reason}"
+                    );
+                    posts.unavailable(format!("{} part(s) wait: {reason}", round.waiting));
+                }
+            }
+            Err(e) => {
+                error!("telegram->matrix: the outbox could not be read: {e:#}");
+                posts.failed(format!("reading the outbox failed: {e:#}"));
+            }
+        }
+        outbox.wait(OUTBOX_CHECK).await;
     }
 }
 
@@ -656,6 +639,13 @@ async fn main() -> Result<()> {
     }
 
     let last_id_path = store_path.join("last_message_id");
+    // Parts still to post, kept across a restart (and a homeserver that is away); a file's
+    // bytes wait in telegram-outbox-files until it is posted.
+    let outbox = Outbox::new(
+        "telegram posts",
+        JsonStore::open(store_path.join("telegram-outbox.json"))?,
+    )
+    .with_files(store_path.join("telegram-outbox-files"));
 
     // ── Matrix client ─────────────────────────────────────────────────────────
 
@@ -682,6 +672,12 @@ async fn main() -> Result<()> {
     info!("Performing initial Matrix sync...");
     matrix.initial_sync().await;
     info!("Initial sync complete");
+    // A part a stop interrupted goes again, with its transaction ID (posted once).
+    outbox.reconcile().await?;
+    supervise(
+        "matrix outbox",
+        deliver_forever(outbox.clone(), matrix.client.clone()),
+    );
 
     // ── Run Telegram update loop and Matrix sync concurrently ─────────────────
     //
@@ -705,6 +701,7 @@ async fn main() -> Result<()> {
             tg,
             updates,
             matrix,
+            outbox,
             last_id_path,
             alive,
         )
@@ -738,6 +735,7 @@ async fn run_telegram_bridge(
     mut tg: TgClient,
     mut updates: mpsc::UnboundedReceiver<UpdatesLike>,
     matrix: Bot,
+    outbox: Outbox<JsonStore>,
     last_id_path: PathBuf,
     alive: Alive,
 ) -> Result<()> {
@@ -791,6 +789,7 @@ async fn run_telegram_bridge(
             &tg,
             &channel_peer,
             &matrix,
+            &outbox,
             last_id,
             history_limit,
             &last_id_path,
@@ -857,7 +856,7 @@ async fn run_telegram_bridge(
                         direction = "telegram->matrix",
                         "Forwarding message"
                     );
-                    forward_message(&tg, &matrix, &msg).await;
+                    forward_message(&tg, &matrix, &outbox, &msg).await;
                     write_last_id(&last_id_path, msg_id).await;
                     last_forwarded = msg_id;
                     backoff.reset();
@@ -1142,5 +1141,139 @@ mod tests {
             "@eve:example.org **now** [click](https://evil.example) &lt;b&gt;x&lt;/b&gt;"
         );
         assert_eq!(sent["m.mentions"], serde_json::json!({}));
+    }
+
+    // ── The outbox ──────────────────────────────────────────────────────────
+
+    use mxbot_common::{
+        matrix_sdk::{config::RequestConfig, ruma::RoomId},
+        outbox::Policy,
+        send::Retry,
+        testing::{
+            wiremock::{matchers, Mock, Request, ResponseTemplate},
+            MatrixMockServer,
+        },
+    };
+    use std::sync::Mutex;
+
+    const A: &str = "!a:example.org";
+    const B: &str = "!b:example.org";
+
+    fn outbox(dir: &std::path::Path) -> Outbox<JsonStore> {
+        Outbox::new(
+            "telegram posts (test)",
+            JsonStore::open(dir.join("telegram-outbox.json")).unwrap(),
+        )
+        .with_policy(Policy {
+            retry: Retry::default().attempts(1),
+            backoff: Duration::ZERO,
+            ..Policy::default()
+        })
+    }
+
+    /// Rooms A and B joined; a send into a room listed in `down` answers 503. The rooms of
+    /// the sends, in order.
+    async fn homeserver(
+        down: Arc<Mutex<Vec<String>>>,
+    ) -> (MatrixMockServer, Client, Arc<Mutex<Vec<String>>>) {
+        let server = MatrixMockServer::new().await;
+        let client = server
+            .client_builder()
+            .on_builder(|b| b.request_config(RequestConfig::new().disable_retry()))
+            .build()
+            .await;
+        server.mock_room_state_encryption().plain().mount().await;
+        for room in [A, B] {
+            server
+                .sync_joined_room(&client, &RoomId::parse(room).unwrap())
+                .await;
+        }
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&sends);
+        Mock::given(matchers::method("PUT"))
+            .and(matchers::path_regex(r"/send/m\.room\.message/"))
+            .respond_with(move |request: &Request| {
+                let room = request.url.path().split('/').nth(5).unwrap_or_default();
+                let room = room.replace("%21", "!").replace("%3A", ":");
+                seen.lock().unwrap().push(room.clone());
+                if down.lock().unwrap().contains(&room) {
+                    ResponseTemplate::new(503)
+                        .set_body_json(serde_json::json!({ "errcode": "M_UNKNOWN", "error": "x" }))
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "event_id": "$posted" }))
+                }
+            })
+            .mount(server.server())
+            .await;
+        (server, client, sends)
+    }
+
+    fn rooms() -> Vec<OwnedRoomId> {
+        [A, B].map(|r| RoomId::parse(r).unwrap()).to_vec()
+    }
+
+    #[tokio::test]
+    async fn a_post_that_failed_in_one_room_is_retried_there_only() {
+        let dir = std::env::temp_dir().join(format!("tg-outbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let down = Arc::new(Mutex::new(vec![B.to_owned()]));
+        let (_server, client, sends) = homeserver(Arc::clone(&down)).await;
+        let outbox = outbox(&dir);
+        let text = text_message("hello", None).unwrap();
+        for row in message_rows(7, None, Some(&text), &rooms()) {
+            outbox.enqueue(row).await.unwrap();
+        }
+        let round = outbox.deliver(&client).await.unwrap();
+        assert_eq!(round.sent.len(), 1);
+        assert_eq!(round.waiting, 1);
+        down.lock().unwrap().clear();
+        let round = outbox.deliver(&client).await.unwrap();
+        assert_eq!(round.sent.len(), 1);
+        assert_eq!(round.sent[0].0.room.as_str(), B);
+        assert_eq!(*sends.lock().unwrap(), [A, B, B], "A once, B again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_message_queued_again_after_a_restart_posts_nothing_twice() {
+        let dir = std::env::temp_dir().join(format!("tg-outbox-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_server, client, sends) = homeserver(Arc::default()).await;
+        let text = text_message("hello", None).unwrap();
+        let first = outbox(&dir);
+        for row in message_rows(7, None, Some(&text), &rooms()) {
+            assert!(first.enqueue(row).await.unwrap());
+        }
+        first.deliver(&client).await.unwrap();
+        drop(first);
+        // the stop came before last_message_id was written: the backfill forwards 7 again
+        let again = outbox(&dir);
+        again.reconcile().await.unwrap();
+        for row in message_rows(7, None, Some(&text), &rooms()) {
+            assert!(!again.enqueue(row).await.unwrap());
+        }
+        assert!(again.deliver(&client).await.unwrap().sent.is_empty());
+        assert_eq!(sends.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_message_is_media_then_text_in_each_room() {
+        let text = text_message("caption", None).unwrap();
+        let media = Message::plain("a picture");
+        let keys: Vec<String> = message_rows(3, Some(&media), Some(&text), &rooms())
+            .iter()
+            .map(|row| row.key().to_owned())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "tg:3:media:!a:example.org",
+                "tg:3:text:!a:example.org",
+                "tg:3:media:!b:example.org",
+                "tg:3:text:!b:example.org"
+            ]
+        );
     }
 }
