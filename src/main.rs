@@ -18,6 +18,7 @@ use mxbot_common::{
     config::{MatrixConfig, SecurityConfig},
     dispatch::InboundBuilder,
     format::{html_escape, Message},
+    ledger::{FromOutbox, Ledger},
     matrix_sdk::{ruma::OwnedRoomId, Client},
     media,
     outbox::{json::JsonStore, Outbox, Outgoing},
@@ -202,6 +203,21 @@ fn text_message(text: &str, entities: Option<&Vec<tl::enums::MessageEntity>>) ->
     format_message(text, entities).map(|(plain, html)| Message::html(plain, html))
 }
 
+/// What the bot posted of each Telegram message, where: the sent rows of its outbox
+/// (`tg:<message>:<part>:<room>`, the keys it has always used).
+type Mirrored = Ledger<FromOutbox<JsonStore>>;
+
+/// The ledger of the channel `channel` over `outbox`: its name is in the transaction IDs, so
+/// the same message number of another channel is another message.
+fn mirrored(channel: &str, outbox: &Outbox<JsonStore>) -> Mirrored {
+    Ledger::new(format!("telegram:{channel}"), FromOutbox(outbox.clone()))
+}
+
+/// The ledger's key of Telegram message `msg_id`.
+fn source(msg_id: i32) -> String {
+    format!("tg:{msg_id}")
+}
+
 // ── Reliability helpers ──────────────────────────────────────────────────────
 
 /// Classifies a Telegram [`InvocationError`] as permanent (retrying is
@@ -301,7 +317,7 @@ async fn backfill(
     tg: &TgClient,
     channel_peer: &grammers_client::peer::Peer,
     matrix: &Bot,
-    outbox: &Outbox<JsonStore>,
+    ledger: &Mirrored,
     last_id: i32,
     history_limit: usize,
     last_id_path: &std::path::Path,
@@ -345,7 +361,7 @@ async fn backfill(
     // Reverse: send oldest first
     batch.reverse();
     for msg in &batch {
-        forward_message(tg, matrix, outbox, msg).await;
+        forward_message(tg, matrix, ledger, msg).await;
         write_last_id(last_id_path, msg.id()).await;
     }
 
@@ -470,10 +486,11 @@ async fn download_media(tg: &TgClient, media: &Media, tg_msg_id: i32) -> Option<
 }
 
 /// The outbox rows of Telegram message `msg_id` for `rooms`: in each room its media (above,
-/// as in Telegram), then its text or caption. One dedup key per message, part and room: the
-/// same message queued again (a backfill after a restart repeats what was queued before the
-/// last ID was written) posts nothing twice.
+/// as in Telegram), then its text or caption. One dedup key per message, part and room, and a
+/// transaction ID from them ([`Ledger::post`]): the same message queued again (a backfill after
+/// a restart repeats what was queued before the last ID was written) posts nothing twice.
 fn message_rows(
+    ledger: &Mirrored,
     msg_id: i32,
     media: Option<&Message>,
     text: Option<&Message>,
@@ -483,11 +500,7 @@ fn message_rows(
     for room in rooms {
         for (part, message) in [("media", media), ("text", text)] {
             if let Some(message) = message {
-                rows.push(Outgoing::new(
-                    format!("tg:{msg_id}:{part}:{room}"),
-                    room,
-                    message,
-                ));
+                rows.push(ledger.post(&source(msg_id), part, room, message));
             }
         }
     }
@@ -510,7 +523,7 @@ fn media_dimensions(data: &[u8]) -> (u32, u32) {
 /// outbox, which posts it (`deliver_forever`) and keeps it on disk until then, so a homeserver
 /// that is away, or a restart, loses nothing. A part that waits holds the parts behind it in
 /// its room only.
-async fn forward_message(tg: &TgClient, matrix: &Bot, outbox: &Outbox<JsonStore>, msg: &TgMessage) {
+async fn forward_message(tg: &TgClient, matrix: &Bot, ledger: &Mirrored, msg: &TgMessage) {
     let msg_id = msg.id();
     let media = match msg.media() {
         Some(media) => download_media(tg, &media, msg_id).await,
@@ -534,7 +547,8 @@ async fn forward_message(tg: &TgClient, matrix: &Bot, outbox: &Outbox<JsonStore>
         );
         return;
     }
-    for row in message_rows(msg_id, media.as_ref(), text.as_ref(), &rooms) {
+    let FromOutbox(outbox) = ledger.store();
+    for row in message_rows(ledger, msg_id, media.as_ref(), text.as_ref(), &rooms) {
         if let Err(e) = outbox.enqueue(row).await {
             error!(
                 tg_msg_id = msg_id,
@@ -644,6 +658,7 @@ async fn main() -> Result<()> {
         JsonStore::open(store_path.join("telegram-outbox.json"))?,
     )
     .with_files(store_path.join("telegram-outbox-files"));
+    let ledger = mirrored(&config.telegram.channel, &outbox);
 
     // ── Matrix client ─────────────────────────────────────────────────────────
 
@@ -689,7 +704,7 @@ async fn main() -> Result<()> {
             tg,
             updates,
             matrix,
-            outbox,
+            ledger,
             last_id_path,
             alive,
         )
@@ -727,7 +742,7 @@ async fn run_telegram_bridge(
     mut tg: TgClient,
     mut updates: mpsc::UnboundedReceiver<UpdatesLike>,
     matrix: Bot,
-    outbox: Outbox<JsonStore>,
+    ledger: Mirrored,
     last_id_path: PathBuf,
     alive: Alive,
 ) -> Result<()> {
@@ -781,7 +796,7 @@ async fn run_telegram_bridge(
             &tg,
             &channel_peer,
             &matrix,
-            &outbox,
+            &ledger,
             last_id,
             history_limit,
             &last_id_path,
@@ -848,7 +863,7 @@ async fn run_telegram_bridge(
                         direction = "telegram->matrix",
                         "Forwarding message"
                     );
-                    forward_message(&tg, &matrix, &outbox, &msg).await;
+                    forward_message(&tg, &matrix, &ledger, &msg).await;
                     write_last_id(&last_id_path, msg_id).await;
                     last_forwarded = msg_id;
                     backoff.reset();
@@ -1158,6 +1173,7 @@ mod tests {
 
     const A: &str = "!a:example.org";
     const B: &str = "!b:example.org";
+    const CHANNEL: &str = "example_channel";
 
     fn outbox(dir: &std::path::Path) -> Outbox<JsonStore> {
         Outbox::new(
@@ -1221,7 +1237,7 @@ mod tests {
         let (_server, client, sends) = homeserver(Arc::clone(&down)).await;
         let outbox = outbox(&dir);
         let text = text_message("hello", None).unwrap();
-        for row in message_rows(7, None, Some(&text), &rooms()) {
+        for row in message_rows(&mirrored(CHANNEL, &outbox), 7, None, Some(&text), &rooms()) {
             outbox.enqueue(row).await.unwrap();
         }
         let round = outbox.deliver(&client).await.unwrap();
@@ -1242,7 +1258,7 @@ mod tests {
         let (_server, client, sends) = homeserver(Arc::default()).await;
         let text = text_message("hello", None).unwrap();
         let first = outbox(&dir);
-        for row in message_rows(7, None, Some(&text), &rooms()) {
+        for row in message_rows(&mirrored(CHANNEL, &first), 7, None, Some(&text), &rooms()) {
             assert!(first.enqueue(row).await.unwrap());
         }
         first.deliver(&client).await.unwrap();
@@ -1250,7 +1266,7 @@ mod tests {
         // the stop came before last_message_id was written: the backfill forwards 7 again
         let again = outbox(&dir);
         again.reconcile().await.unwrap();
-        for row in message_rows(7, None, Some(&text), &rooms()) {
+        for row in message_rows(&mirrored(CHANNEL, &again), 7, None, Some(&text), &rooms()) {
             assert!(!again.enqueue(row).await.unwrap());
         }
         assert!(again.deliver(&client).await.unwrap().sent.is_empty());
@@ -1267,7 +1283,7 @@ mod tests {
         text: Option<&Message>,
     ) -> Vec<bool> {
         let mut new = Vec::new();
-        for row in message_rows(msg_id, media, text, &rooms()) {
+        for row in message_rows(&mirrored(CHANNEL, outbox), msg_id, media, text, &rooms()) {
             new.push(outbox.enqueue(row).await.unwrap());
         }
         new
@@ -1357,14 +1373,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn a_message_goes_with_one_transaction_id_and_the_ledger_finds_where_it_went() {
+        let dir = std::env::temp_dir().join(format!("tg-outbox-ledger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (server, client, _) = homeserver(Arc::default()).await;
+        let text = text_message("hello", None).unwrap();
+        let first = outbox(&dir);
+        queue(&first, 9, None, Some(&text)).await;
+        first.deliver(&client).await.unwrap();
+        // the outbox lost (a fresh store): queued again, it goes with the same transaction IDs,
+        // and the homeserver answers with the events it made then
+        std::fs::remove_dir_all(&dir).unwrap();
+        let fresh = outbox(&dir);
+        queue(&fresh, 9, None, Some(&text)).await;
+        fresh.deliver(&client).await.unwrap();
+        let txns: Vec<String> = sends_of(&server).await.into_iter().map(|s| s.1).collect();
+        let ledger = mirrored(CHANNEL, &fresh);
+        let expected: Vec<String> = [A, A, B, B]
+            .iter()
+            .map(|room| {
+                ledger
+                    .send_key("tg:9", "text")
+                    .txn_in(&RoomId::parse(room).unwrap())
+                    .to_string()
+            })
+            .collect();
+        let mut sorted = txns.clone();
+        sorted.sort();
+        let mut expected_sorted = expected.clone();
+        expected_sorted.sort();
+        assert_eq!(sorted, expected_sorted);
+        // another channel's message 9 is another message
+        assert_ne!(
+            mirrored("another_channel", &fresh)
+                .send_key("tg:9", "text")
+                .txn_in(&RoomId::parse(A).unwrap()),
+            ledger
+                .send_key("tg:9", "text")
+                .txn_in(&RoomId::parse(A).unwrap())
+        );
+        // where it went, as an edit or a deletion on Telegram would need it
+        let entries: Vec<(String, String)> = ledger
+            .entries("tg:9")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.room.to_string(), e.part))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (A.to_owned(), "text".to_owned()),
+                (B.to_owned(), "text".to_owned())
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_message_is_media_then_text_in_each_room() {
         let text = text_message("caption", None).unwrap();
         let media = Message::plain("a picture");
-        let keys: Vec<String> = message_rows(3, Some(&media), Some(&text), &rooms())
-            .iter()
-            .map(|row| row.key().to_owned())
-            .collect();
+        let dir = std::env::temp_dir().join(format!("tg-outbox-keys-{}", std::process::id()));
+        let outbox = outbox(&dir);
+        let keys: Vec<String> = message_rows(
+            &mirrored(CHANNEL, &outbox),
+            3,
+            Some(&media),
+            Some(&text),
+            &rooms(),
+        )
+        .iter()
+        .map(|row| row.key().to_owned())
+        .collect();
         assert_eq!(
             keys,
             [
