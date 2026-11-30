@@ -1147,7 +1147,7 @@ mod tests {
 
     use mxbot_common::{
         matrix_sdk::{config::RequestConfig, ruma::RoomId},
-        outbox::Policy,
+        outbox::{Policy, Store as _},
         send::Retry,
         testing::{
             wiremock::{matchers, Mock, Request, ResponseTemplate},
@@ -1255,6 +1255,105 @@ mod tests {
         }
         assert!(again.deliver(&client).await.unwrap().sent.is_empty());
         assert_eq!(sends.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rows of Telegram message `msg_id` queued as `forward_message` queues them: whether
+    /// each was new.
+    async fn queue(
+        outbox: &Outbox<JsonStore>,
+        msg_id: i32,
+        media: Option<&Message>,
+        text: Option<&Message>,
+    ) -> Vec<bool> {
+        let mut new = Vec::new();
+        for row in message_rows(msg_id, media, text, &rooms()) {
+            new.push(outbox.enqueue(row).await.unwrap());
+        }
+        new
+    }
+
+    /// The sends the homeserver received: (room, transaction ID, body).
+    async fn sends_of(server: &MatrixMockServer) -> Vec<(String, String, String)> {
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "PUT" && r.url.path().contains("/send/"))
+            .map(|r| {
+                let parts: Vec<&str> = r.url.path().split('/').collect();
+                let room = parts[5].replace("%21", "!").replace("%3A", ":");
+                let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                (
+                    room,
+                    parts
+                        .last()
+                        .unwrap()
+                        .replace("%21", "!")
+                        .replace("%3A", ":"),
+                    body["body"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn messages_the_image_before_queued_are_not_posted_again_after_an_update() {
+        let dir = std::env::temp_dir().join(format!("tg-outbox-before-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (server, client, _) = homeserver(Arc::default()).await;
+        let (seven, eight, nine) = (
+            text_message("seven", None).unwrap(),
+            text_message("eight", None).unwrap(),
+            text_message("nine", None).unwrap(),
+        );
+        // the outbox as the image before leaves it: message 7 posted in both rooms, message 8
+        // queued (its rows keyed and with a transaction ID of their own), last_message_id 6
+        {
+            let before = outbox(&dir);
+            for (id, message) in [(7, &seven), (8, &eight)] {
+                for room in [A, B] {
+                    let room = RoomId::parse(room).unwrap();
+                    let row = Outgoing::new(format!("tg:{id}:text:{room}"), &room, message)
+                        .send_key(&mxbot_common::send::SendKey::stored(format!(
+                            "old-{id}-{room}"
+                        )));
+                    before.enqueue(row).await.unwrap();
+                }
+            }
+            let store = before.store();
+            for mut row in store.rows(&[mxbot_common::outbox::State::Pending]).unwrap() {
+                if row.key.starts_with("tg:7:") {
+                    row.state = mxbot_common::outbox::State::Sent;
+                    row.event_id = Some("$old-7".try_into().unwrap());
+                    row.done_at = Some(1);
+                    row.content = None;
+                    store.update(&row).unwrap();
+                }
+            }
+        }
+        // after the update the backfill forwards 7, 8 and 9
+        let after = outbox(&dir);
+        after.reconcile().await.unwrap();
+        assert_eq!(queue(&after, 7, None, Some(&seven)).await, [false, false]);
+        assert_eq!(queue(&after, 8, None, Some(&eight)).await, [false, false]);
+        assert_eq!(queue(&after, 9, None, Some(&nine)).await, [true, true]);
+        after.deliver(&client).await.unwrap();
+        let sends = sends_of(&server).await;
+        let described: Vec<(&str, &str)> = sends
+            .iter()
+            .map(|(room, _, body)| (room.as_str(), body.as_str()))
+            .collect();
+        assert_eq!(
+            described,
+            [(A, "eight"), (A, "nine"), (B, "eight"), (B, "nine")]
+        );
+        // message 8 with the transaction IDs it was queued with
+        assert_eq!(sends[0].1, format!("old-8-{A}"));
+        assert_eq!(sends[2].1, format!("old-8-{B}"));
+        assert!(after.deliver(&client).await.unwrap().sent.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
