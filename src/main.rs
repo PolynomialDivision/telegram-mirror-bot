@@ -267,6 +267,28 @@ fn spawn_sender_pool(
 
 // ── Last-ID persistence ───────────────────────────────────────────────────────
 
+/// The last mirrored message ID, in `store/last_message_id` (the number as text).
+#[derive(Clone)]
+struct LastId {
+    path: PathBuf,
+}
+
+impl LastId {
+    async fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        Ok(Self { path: path.into() })
+    }
+
+    /// The last mirrored message ID; 0 when nothing was mirrored yet.
+    async fn get(&self) -> i32 {
+        read_last_id(&self.path).await
+    }
+
+    /// Remember `id` as mirrored.
+    async fn set(&self, id: i32) {
+        write_last_id(&self.path, id).await;
+    }
+}
+
 /// The last mirrored message ID; 0 when nothing was mirrored yet (no file). A file that
 /// cannot be read or parsed is reported, since 0 means "first run" (history_limit backfill).
 async fn read_last_id(path: &std::path::Path) -> i32 {
@@ -320,7 +342,7 @@ async fn backfill(
     ledger: &Mirrored,
     last_id: i32,
     history_limit: usize,
-    last_id_path: &std::path::Path,
+    last: &LastId,
 ) -> Result<()> {
     let is_first_run = last_id == 0;
 
@@ -362,7 +384,7 @@ async fn backfill(
     batch.reverse();
     for msg in &batch {
         forward_message(tg, matrix, ledger, msg).await;
-        write_last_id(last_id_path, msg.id()).await;
+        last.set(msg.id()).await;
     }
 
     info!("Backfill complete");
@@ -650,7 +672,7 @@ async fn main() -> Result<()> {
         info!("Already signed in");
     }
 
-    let last_id_path = store_path.join("last_message_id");
+    let last = LastId::open(store_path.join("last_message_id")).await?;
     // Parts still to post, kept across a restart (and a homeserver that is away); a file's
     // bytes wait in telegram-outbox-files until it is posted.
     let outbox = Outbox::new(
@@ -705,7 +727,7 @@ async fn main() -> Result<()> {
             updates,
             matrix,
             ledger,
-            last_id_path,
+            last,
             alive,
         )
     });
@@ -743,7 +765,7 @@ async fn run_telegram_bridge(
     mut updates: mpsc::UnboundedReceiver<UpdatesLike>,
     matrix: Bot,
     ledger: Mirrored,
-    last_id_path: PathBuf,
+    last: LastId,
     alive: Alive,
 ) -> Result<()> {
     let mut backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(120)).with_jitter();
@@ -791,7 +813,7 @@ async fn run_telegram_bridge(
 
         // Catch up on anything sent while we were disconnected (also covers the very first run).
         // A failure here is not fatal: live updates still start.
-        let last_id = read_last_id(&last_id_path).await;
+        let last_id = last.get().await;
         if let Err(e) = backfill(
             &tg,
             &channel_peer,
@@ -799,7 +821,7 @@ async fn run_telegram_bridge(
             &ledger,
             last_id,
             history_limit,
-            &last_id_path,
+            &last,
         )
         .await
         {
@@ -830,7 +852,7 @@ async fn run_telegram_bridge(
                 continue 'reconnect;
             }
         };
-        let mut last_forwarded = read_last_id(&last_id_path).await;
+        let mut last_forwarded = last.get().await;
         info!(chat = %channel, "Listening for Telegram updates");
         backoff.reset();
         let mut ticks = tokio::time::interval(TELEGRAM_TICK_INTERVAL);
@@ -864,7 +886,7 @@ async fn run_telegram_bridge(
                         "Forwarding message"
                     );
                     forward_message(&tg, &matrix, &ledger, &msg).await;
-                    write_last_id(&last_id_path, msg_id).await;
+                    last.set(msg_id).await;
                     last_forwarded = msg_id;
                     backoff.reset();
                     alive.ok();
@@ -1065,6 +1087,49 @@ mod tests {
         write_last_id(&path, 12).await;
         assert_eq!(read_last_id(&path).await, 12);
         assert!(!dir.join("last_message_id.tmp").exists());
+        fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    /// `store/last_message_id` as the image before this one leaves it (the number, no line
+    /// end): read at a start, a message at or below it is not mirrored again, the next one is,
+    /// and the file says so in the same form.
+    #[tokio::test]
+    async fn the_last_id_the_image_before_left_is_carried_on() {
+        let dir = std::env::temp_dir().join(format!("tg-mirror-carried-{}", std::process::id()));
+        fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("last_message_id");
+        std::fs::write(&path, "4711").unwrap();
+
+        let last = LastId::open(&path).await.unwrap();
+        let last_forwarded = last.get().await;
+        assert_eq!(last_forwarded, 4711);
+        assert!(!is_new_message(4711, last_forwarded), "not mirrored twice");
+        assert!(!is_new_message(4700, last_forwarded));
+        assert!(
+            is_new_message(4712, last_forwarded),
+            "the next one is not forgotten"
+        );
+        last.set(4712).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "4712");
+
+        // a restart
+        let last = LastId::open(&path).await.unwrap();
+        assert_eq!(last.get().await, 4712);
+        assert!(!is_new_message(4712, last.get().await));
+        fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    /// A file that is not a number, or a negative one, counts as a first run (as no file).
+    #[tokio::test]
+    async fn an_unreadable_last_id_counts_as_a_first_run() {
+        let dir = std::env::temp_dir().join(format!("tg-mirror-unreadable-{}", std::process::id()));
+        fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("last_message_id");
+        for (content, expected) in [("42\n", 42), ("", 0), ("-1", 0), ("4x", 0)] {
+            std::fs::write(&path, content).unwrap();
+            let last = LastId::open(&path).await.unwrap();
+            assert_eq!(last.get().await, expected, "{content:?}");
+        }
         fs::remove_dir_all(&dir).await.unwrap();
     }
 
