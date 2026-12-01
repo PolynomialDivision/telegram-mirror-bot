@@ -13,6 +13,19 @@ channel = "YourChannelUsername"
 # On subsequent runs all messages since the last one are always forwarded.
 history_limit = 50
 
+# An edit in the channel edits the mirrored message in each room (quietly: an edit rings
+# nobody), a deletion takes it away. Waits for the homeserver and survives a restart. What
+# Telegram tells the account: edits and deletions while it listens; edits made while it was
+# not listening are found again at the next start among the last 50 messages, deletions are
+# not. The bot knows where a message went for 30 days (at most 2000 sent parts); older
+# messages are left as they are. Default true.
+# follow_edits = true
+
+# A picture, video or file and its caption are one Matrix event (the caption as its text,
+# with Telegram's formatting); false: the file, then the caption as a message of its own.
+# Albums stay one event per picture. Default true.
+# caption_with_media = true
+
 [matrix]
 homeserver = "https://matrix.org"
 user_id = "@yourbot:matrix.org"

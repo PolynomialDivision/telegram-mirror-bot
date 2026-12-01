@@ -18,10 +18,10 @@ use mxbot_common::{
     config::{MatrixConfig, SecurityConfig},
     dispatch::InboundBuilder,
     format::{html_escape, Message},
-    ledger::{FromOutbox, Ledger},
+    ledger::{part_of, FromOutbox, Ledger},
     matrix_sdk::{ruma::OwnedRoomId, Client},
     media,
-    outbox::{json::JsonStore, Outbox, Outgoing},
+    outbox::{json::JsonStore, Outbox, Outgoing, Policy, Row},
     persist::{IfDamaged, JsonFile, NotSaved},
     retry::Backoff,
     supervise::{report, supervise, supervise_ticking, Alive},
@@ -51,10 +51,58 @@ struct TelegramConfig {
     /// How many recent messages to send on the very first run (0 = none).
     #[serde(default = "default_history_limit")]
     history_limit: usize,
+    /// Edits and deletions in the channel are followed in the Matrix rooms.
+    #[serde(default = "on")]
+    follow_edits: bool,
+    /// A picture, video or file and its caption are one Matrix event; off: the file, then the
+    /// caption as a text of its own (as before).
+    #[serde(default = "on")]
+    caption_with_media: bool,
 }
 
 fn default_history_limit() -> usize {
     50
+}
+
+fn on() -> bool {
+    true
+}
+
+/// What the mirror does beyond posting new messages ([`TelegramConfig`]).
+#[derive(Clone, Copy, Debug)]
+struct Mirroring {
+    follow_edits: bool,
+    caption_with_media: bool,
+}
+
+impl From<&TelegramConfig> for Mirroring {
+    fn from(config: &TelegramConfig) -> Self {
+        Self {
+            follow_edits: config.follow_edits,
+            caption_with_media: config.caption_with_media,
+        }
+    }
+}
+
+/// How long the mirror knows where a message went (its sent outbox rows), so that an edit or a
+/// deletion on Telegram reaches it: Telegram lets a channel edit a post for good, people
+/// correct one within hours or days. 30 days, at most this many rows (posts, edits and
+/// redactions in every room; about 30 days of 30 posts a day in two rooms). Older ones are
+/// left as they are.
+const KEEP_MIRRORED: Duration = Duration::from_secs(30 * 24 * 3600);
+const MAX_MIRRORED: usize = 2000;
+
+/// The outbox's policy: with edits followed, sent rows are kept [`KEEP_MIRRORED`]; else as
+/// before (the outbox's default).
+fn outbox_policy(mirroring: Mirroring) -> Policy {
+    match mirroring.follow_edits {
+        true => Policy {
+            keep_sent: KEEP_MIRRORED,
+            max_sent: MAX_MIRRORED,
+            ..Policy::default()
+        },
+        false => Policy::default(),
+    }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -199,9 +247,15 @@ fn format_message(
 }
 
 /// The text of a Telegram message as a Matrix message: Telegram's formatting as HTML, the text
-/// itself escaped; it notifies nobody.
+/// itself escaped; it notifies nobody (what a text part sends, in the tests).
+#[cfg(test)]
 fn text_message(text: &str, entities: Option<&Vec<tl::enums::MessageEntity>>) -> Option<Message> {
-    format_message(text, entities).map(|(plain, html)| Message::html(plain, html))
+    format_message(text, entities).as_ref().map(as_text)
+}
+
+/// A formatted text (plain, HTML) as a Matrix message.
+fn as_text((plain, html): &(String, String)) -> Message {
+    Message::html(plain.clone(), html.clone())
 }
 
 /// What the bot posted of each Telegram message, where: the sent rows of its outbox
@@ -304,9 +358,16 @@ fn is_new_message(msg_id: i32, last_forwarded: i32) -> bool {
 
 // ── History backfill ──────────────────────────────────────────────────────────
 
+/// How many messages mirrored before a (re)connect are looked at for edits made while the bot
+/// was not listening.
+const EDIT_LOOKBACK: usize = 50;
+
 /// Fetch and forward messages that arrived since `last_id`.
 /// On first run (last_id == 0) caps at `history_limit` messages.
 /// Messages are fetched newest-first and sent oldest-first.
+/// With edits followed, the [`EDIT_LOOKBACK`] messages before them are looked at too: an edit
+/// made while the bot was not listening is followed now (each edit once).
+#[allow(clippy::too_many_arguments)]
 async fn backfill(
     tg: &TgClient,
     channel_peer: &grammers_client::peer::Peer,
@@ -315,6 +376,7 @@ async fn backfill(
     last_id: i32,
     history_limit: usize,
     last: &LastId,
+    mirroring: Mirroring,
 ) -> Result<()> {
     let is_first_run = last_id == 0;
 
@@ -334,10 +396,21 @@ async fn backfill(
 
     let mut iter = tg.iter_messages(peer_ref);
     let mut batch: Vec<TgMessage> = Vec::new();
+    // mirrored before, edited since
+    let mut edited: Vec<TgMessage> = Vec::new();
+    let mut looked_back = 0;
 
     while let Some(msg) = iter.next().await? {
         if msg.id() <= last_id {
-            break; // already sent everything newer than this
+            // already sent everything newer than this
+            if !mirroring.follow_edits || looked_back >= EDIT_LOOKBACK {
+                break;
+            }
+            looked_back += 1;
+            if msg.edit_date().is_some() {
+                edited.push(msg);
+            }
+            continue;
         }
         batch.push(msg);
         if is_first_run && batch.len() >= history_limit {
@@ -347,19 +420,19 @@ async fn backfill(
 
     if batch.is_empty() {
         info!("No new history to backfill");
-        return Ok(());
+    } else {
+        info!("Backfilling {} messages", batch.len());
+        // Reverse: send oldest first
+        batch.reverse();
+        for msg in &batch {
+            forward_message(tg, matrix, ledger, msg, mirroring).await;
+            last.set(msg.id()).await;
+        }
+        info!("Backfill complete");
     }
-
-    info!("Backfilling {} messages", batch.len());
-
-    // Reverse: send oldest first
-    batch.reverse();
-    for msg in &batch {
-        forward_message(tg, matrix, ledger, msg).await;
-        last.set(msg.id()).await;
+    for msg in edited.iter().rev() {
+        edit_message(tg, ledger, msg, last_id, mirroring).await;
     }
-
-    info!("Backfill complete");
     Ok(())
 }
 
@@ -415,6 +488,30 @@ impl PreparedMedia {
         media::Attachment::new(self.filename.clone(), self.mime.clone(), self.bytes.clone())
             .dimensions(self.width, self.height)
             .playable()
+    }
+
+    /// The file with `text` (plain, HTML) as its caption: the caption is the body, the file
+    /// name `filename`.
+    fn with_caption(&self, text: Option<&(String, String)>) -> Message {
+        let attachment = match text {
+            Some((plain, html)) => self.attachment().caption_html(plain, html),
+            None => self.attachment(),
+        };
+        Message::file(Arc::new(attachment))
+    }
+}
+
+/// The messages a Telegram message posts: its file with the text as caption (one event), or,
+/// with `caption_with_media` off or without a file, the file and the text apart.
+fn post_parts(
+    media: Option<&PreparedMedia>,
+    text: Option<&(String, String)>,
+    caption_with_media: bool,
+) -> (Option<Message>, Option<Message>) {
+    match media {
+        Some(media) if caption_with_media => (Some(media.with_caption(text)), None),
+        Some(media) => (Some(media.with_caption(None)), text.map(as_text)),
+        None => (None, text.map(as_text)),
     }
 }
 
@@ -517,15 +614,21 @@ fn media_dimensions(data: &[u8]) -> (u32, u32) {
 /// outbox, which posts it (`deliver_forever`) and keeps it on disk until then, so a homeserver
 /// that is away, or a restart, loses nothing. A part that waits holds the parts behind it in
 /// its room only.
-async fn forward_message(tg: &TgClient, matrix: &Bot, ledger: &Mirrored, msg: &TgMessage) {
+async fn forward_message(
+    tg: &TgClient,
+    matrix: &Bot,
+    ledger: &Mirrored,
+    msg: &TgMessage,
+    mirroring: Mirroring,
+) {
     let msg_id = msg.id();
     let media = match msg.media() {
         Some(media) => download_media(tg, &media, msg_id).await,
         None => None,
     };
-    // uploaded when its row goes out, once per kind (plain, encrypted) within a round
-    let media = media.map(|media| Message::file(Arc::new(media.attachment())));
-    let text = text_message(msg.text(), msg.fmt_entities());
+    let text = format_message(msg.text(), msg.fmt_entities());
+    // a file is uploaded when its row goes out, once per kind (plain, encrypted) in a round
+    let (media, text) = post_parts(media.as_ref(), text.as_ref(), mirroring.caption_with_media);
     if media.is_none() && text.is_none() {
         return;
     }
@@ -549,6 +652,148 @@ async fn forward_message(tg: &TgClient, matrix: &Bot, ledger: &Mirrored, msg: &T
                 "telegram->matrix: could not keep a part to send: {e:#}"
             );
         }
+    }
+}
+
+/// A Telegram message as it is after an edit.
+struct Edited {
+    id: i32,
+    /// When it was edited (Unix seconds): the revision of its messages in Matrix.
+    at: i64,
+    /// Its text (plain, HTML), if it has one.
+    text: Option<(String, String)>,
+}
+
+/// Follow `edited` in the Matrix rooms, when edits are followed: each message mirrored of it
+/// that was queued before the edit is edited to the new version (quietly, through the outbox:
+/// it waits for the homeserver and survives a restart), each once per edit. `download` fetches
+/// its file, only when one of its messages is a file. How many edits were queued; nothing for a
+/// message the bot does not know (any more).
+async fn follow_edit<F, Fut>(
+    ledger: &Mirrored,
+    edited: Edited,
+    mirroring: Mirroring,
+    download: F,
+) -> Result<usize>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<PreparedMedia>>,
+{
+    if !mirroring.follow_edits {
+        return Ok(0);
+    }
+    let source = source(edited.id);
+    let revision = edited.at.to_string();
+    if ledger.edits_queued(&source, &revision).await? {
+        return Ok(0);
+    }
+    let messages = ledger.messages(&source).await?;
+    let parts: Vec<(String, &Row)> = messages
+        .iter()
+        .map(|row| (part_of(&row.key, &source, &row.room), row))
+        .collect();
+    if parts.is_empty() {
+        return Ok(0);
+    }
+    let media = match parts.iter().any(|(part, _)| part == "media") {
+        true => download().await,
+        false => None,
+    };
+    // the rooms where file and caption are two messages (posted so before, or switched off)
+    let apart: Vec<OwnedRoomId> = parts
+        .iter()
+        .filter(|(part, _)| part == "text")
+        .map(|(_, row)| row.room.clone())
+        .collect();
+    let text = edited.text.as_ref();
+    ledger
+        .queue_edits(&source, &revision, |part, row| {
+            // queued after the edit: it shows this version already
+            if row.created_at > u64::try_from(edited.at).unwrap_or(0) {
+                return None;
+            }
+            match part {
+                "text" => text.map(as_text),
+                // apart from its caption: edited only when the file is another
+                "media" if apart.contains(&row.room) => media
+                    .as_ref()
+                    .filter(|media| !row.file.as_ref().is_some_and(|f| f.holds(&media.bytes)))
+                    .map(|media| media.with_caption(None)),
+                "media" => media.as_ref().map(|media| media.with_caption(text)),
+                _ => None,
+            }
+        })
+        .await
+}
+
+/// Take away what was mirrored of the Telegram messages `ids` (deleted in the channel), when
+/// edits are followed: a message not posted yet is never posted, the others are redacted
+/// through the outbox. How many messages go.
+async fn follow_deletion(ledger: &Mirrored, ids: &[i32], mirroring: Mirroring) -> Result<usize> {
+    if !mirroring.follow_edits {
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for id in ids {
+        removed += ledger.queue_removal(&source(*id), None).await?;
+    }
+    Ok(removed)
+}
+
+/// An edit of a message in the channel ([`follow_edit`]): one Telegram shows as edited (not one
+/// it marks as hidden, nor a change without an edit date), of a message mirrored already (a
+/// newer one is posted as it is now).
+async fn edit_message(
+    tg: &TgClient,
+    ledger: &Mirrored,
+    msg: &TgMessage,
+    last_forwarded: i32,
+    mirroring: Mirroring,
+) {
+    if msg.edit_hide() || is_new_message(msg.id(), last_forwarded) {
+        return;
+    }
+    let Some(at) = msg.edit_date() else {
+        return;
+    };
+    let msg_id = msg.id();
+    let edited = Edited {
+        id: msg_id,
+        at: at.timestamp(),
+        text: format_message(msg.text(), msg.fmt_entities()),
+    };
+    let media = msg.media();
+    let download = || async {
+        match &media {
+            Some(media) => download_media(tg, media, msg_id).await,
+            None => None,
+        }
+    };
+    match follow_edit(ledger, edited, mirroring, download).await {
+        Ok(0) => {}
+        Ok(edits) => info!(
+            tg_msg_id = msg_id,
+            edits,
+            direction = "telegram->matrix",
+            "Following an edit"
+        ),
+        Err(e) => error!(
+            tg_msg_id = msg_id,
+            "telegram->matrix: could not keep an edit to send: {e:#}"
+        ),
+    }
+}
+
+/// Messages deleted in the channel ([`follow_deletion`]).
+async fn delete_messages(ledger: &Mirrored, ids: &[i32], mirroring: Mirroring) {
+    match follow_deletion(ledger, ids, mirroring).await {
+        Ok(0) => {}
+        Ok(removed) => info!(
+            removed,
+            direction = "telegram->matrix",
+            "Following a deletion"
+        ),
+        Err(e) => error!("telegram->matrix: could not keep a deletion to send: {e:#}"),
     }
 }
 
@@ -647,10 +892,12 @@ async fn main() -> Result<()> {
     let last = LastId::open(store_path.join("last_message_id")).await?;
     // Parts still to post, kept across a restart (and a homeserver that is away); a file's
     // bytes wait in telegram-outbox-files until it is posted.
+    let mirroring = Mirroring::from(&config.telegram);
     let outbox = Outbox::new(
         "telegram posts",
         JsonStore::open(store_path.join("telegram-outbox.json"))?,
     )
+    .with_policy(outbox_policy(mirroring))
     .with_files(store_path.join("telegram-outbox-files"));
     let ledger = mirrored(&config.telegram.channel, &outbox);
 
@@ -691,6 +938,7 @@ async fn main() -> Result<()> {
             config.telegram.api_id,
             config.telegram.channel.clone(),
             config.telegram.history_limit,
+            mirroring,
             tg,
             updates,
             matrix,
@@ -724,6 +972,7 @@ async fn run_telegram_bridge(
     api_id: i32,
     channel: String,
     history_limit: usize,
+    mirroring: Mirroring,
     mut tg: TgClient,
     mut updates: mpsc::UnboundedReceiver<UpdatesLike>,
     matrix: Bot,
@@ -785,6 +1034,7 @@ async fn run_telegram_bridge(
             last_id,
             history_limit,
             &last,
+            mirroring,
         )
         .await
         {
@@ -848,10 +1098,25 @@ async fn run_telegram_bridge(
                         direction = "telegram->matrix",
                         "Forwarding message"
                     );
-                    forward_message(&tg, &matrix, &ledger, &msg).await;
+                    forward_message(&tg, &matrix, &ledger, &msg, mirroring).await;
                     last.set(msg_id).await;
                     last_forwarded = msg_id;
                     backoff.reset();
+                    alive.ok();
+                }
+                Ok(Update::MessageEdited(msg)) => {
+                    if msg.outgoing() || msg.peer_id() != channel_peer_id {
+                        continue;
+                    }
+                    edit_message(&tg, &ledger, &msg, last_forwarded, mirroring).await;
+                    alive.ok();
+                }
+                Ok(Update::MessageDeleted(deletion)) => {
+                    // only a channel's deletion says which chat it is in
+                    if deletion.channel_id().and_then(PeerId::channel) != Some(channel_peer_id) {
+                        continue;
+                    }
+                    delete_messages(&ledger, deletion.messages(), mirroring).await;
                     alive.ok();
                 }
                 Ok(_) => {}
@@ -897,6 +1162,9 @@ fn inbound(matrix: &Bot) -> InboundBuilder {
 
 #[cfg(test)]
 mod inbound_tests;
+
+#[cfg(test)]
+mod mirror_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1157,6 +1425,24 @@ mod tests {
             .expect("the config house-infra renders");
         config.security.validate().unwrap();
         assert_eq!(config.telegram.history_limit, 50);
+    }
+
+    #[test]
+    fn edits_and_captions_are_on_unless_switched_off() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/house-infra-config.toml");
+        let config: Config = mxbot_common::config::load_toml(std::path::Path::new(path)).unwrap();
+        let on = Mirroring::from(&config.telegram);
+        assert!(on.follow_edits && on.caption_with_media);
+        let rendered = std::fs::read_to_string(path).unwrap().replace(
+            "[telegram]\n",
+            "[telegram]\nfollow_edits = false\ncaption_with_media = false\n",
+        );
+        let off = std::env::temp_dir().join(format!("tg-config-off-{}.toml", std::process::id()));
+        std::fs::write(&off, rendered).unwrap();
+        let config: Config = mxbot_common::config::load_toml(&off).unwrap();
+        let _ = std::fs::remove_file(&off);
+        let off = Mirroring::from(&config.telegram);
+        assert!(!off.follow_edits && !off.caption_with_media);
     }
 
     #[test]
@@ -1515,16 +1801,17 @@ mod tests {
         PreparedMedia::new("photo.jpg".into(), mime::IMAGE_JPEG, vec![0xff, 0xd8, 1, 2])
     }
 
+    /// Switched off (`caption_with_media = false`), as before.
     #[tokio::test]
-    async fn a_picture_and_its_caption_are_two_events_in_each_room() {
+    async fn a_picture_and_its_caption_are_two_events_in_each_room_when_switched_off() {
         let dir = std::env::temp_dir().join(format!("tg-outbox-caption-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (server, client, _) = homeserver(Arc::default()).await;
         accept_uploads(&server).await;
         let outbox = outbox(&dir).with_files(dir.join("files"));
-        let media = Message::file(Arc::new(picture().attachment()));
-        let caption = text_message("Look", Some(&vec![bold(0, 4)])).unwrap();
-        queue(&outbox, 3, Some(&media), Some(&caption)).await;
+        let text = format_message("Look", Some(&vec![bold(0, 4)]));
+        let (media, caption) = post_parts(Some(&picture()), text.as_ref(), false);
+        queue(&outbox, 3, media.as_ref(), caption.as_ref()).await;
         outbox.deliver(&client).await.unwrap();
         let sent = contents_of(&server).await;
         let described: Vec<(&str, &str, &str)> = sent
