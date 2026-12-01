@@ -163,3 +163,40 @@ async fn a_console_command_the_server_sends_twice_is_answered_once() {
     mirror.deliver(ADMIN_DM, vec![asked()]).await;
     assert_eq!(mirror.sent().await.len(), 1);
 }
+
+/// The number of sync requests the bot made so far.
+async fn syncs(server: &Homeserver) -> usize {
+    server.requests_to("/sync").await.len()
+}
+
+/// Once started, the Matrix side syncs; a failed sync is followed by another one (the loop
+/// reconnects), and what arrives then is handled.
+#[tokio::test]
+async fn the_matrix_side_syncs_and_reconnects_after_a_failed_sync() {
+    use mxbot_common::testing::wiremock::{
+        matchers::{method, path_regex},
+        Mock, ResponseTemplate,
+    };
+    let mirror = mirror_bot().await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/sync$"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(mirror.server.server().server())
+        .await;
+    let before = syncs(&mirror.server).await;
+    let running = tokio::spawn(run_matrix(mirror.bot.clone(), mirror.inbound.clone()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    // the failed request, then at least two of the reconnected loop
+    while syncs(&mirror.server).await < before + 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sync did not go on"
+        );
+        assert!(!running.is_finished(), "the Matrix side ended");
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!running.is_finished(), "the Matrix side ended");
+    running.abort();
+}

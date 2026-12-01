@@ -684,11 +684,7 @@ async fn main() -> Result<()> {
     // Telegram side's end exits through supervise_ticking), or on SIGTERM/SIGINT
     // for a clean shutdown.
 
-    let matrix_sync_handle = tokio::spawn({
-        let matrix = matrix.clone();
-        async move { mxbot_common::sync::sync_forever_with(&matrix.client, || {}).await }
-    });
-
+    let matrix_side = matrix.clone();
     supervise_ticking("telegram updates", TELEGRAM_ALIVE_WITHIN, |alive| {
         run_telegram_bridge(
             session,
@@ -702,6 +698,16 @@ async fn main() -> Result<()> {
             last,
             alive,
         )
+    });
+
+    run_matrix(matrix_side, inbound).await
+}
+
+/// The Matrix sync until SIGTERM/SIGINT, then a console answer under way is finished.
+async fn run_matrix(matrix: Bot, inbound: mxbot_common::dispatch::Inbound) -> Result<()> {
+    let matrix_sync_handle = tokio::spawn({
+        let matrix = matrix.clone();
+        async move { mxbot_common::sync::sync_forever_with(&matrix.client, || {}).await }
     });
 
     tokio::select! {
