@@ -605,7 +605,7 @@ async fn main() -> Result<()> {
     fs::create_dir_all(&store_path).await?;
 
     // Liveness: mxbot-common's heartbeat file (MXBOT_HEARTBEAT_FILE), refreshed by every
-    // successful Matrix sync (sync_forever_with below), so a dead sync or a wedged runtime
+    // successful Matrix sync (Bot::run below), so a dead sync or a wedged runtime
     // both make the health check fail. The Telegram side ticks while it listens, so one stuck
     // reconnecting or hanging stops the heartbeat too (supervise_ticking below).
 
@@ -662,7 +662,7 @@ async fn main() -> Result<()> {
         .await?;
 
     // Room messages: only the shared admin console applies here.
-    let inbound = inbound(&matrix).start().await?;
+    inbound(&matrix).start().await?;
 
     // Do an initial sync so the bot knows which rooms it has joined (also
     // joins invites received while offline), then spawn continuous sync.
@@ -681,8 +681,8 @@ async fn main() -> Result<()> {
     // Both sides are supervised: a transient failure on either one is retried
     // with backoff in place, and neither side's failure takes the other down.
     // The whole process only exits on a genuinely unrecoverable error (the
-    // Telegram side's end exits through supervise_ticking), or on SIGTERM/SIGINT
-    // for a clean shutdown.
+    // Telegram side's end exits through supervise_ticking), on a token the
+    // homeserver rejects, or on SIGTERM/SIGINT for a clean shutdown.
 
     let matrix_side = matrix.clone();
     supervise_ticking("telegram updates", TELEGRAM_ALIVE_WITHIN, |alive| {
@@ -700,29 +700,14 @@ async fn main() -> Result<()> {
         )
     });
 
-    run_matrix(matrix_side, inbound).await
+    run_matrix(matrix_side).await
 }
 
-/// The Matrix sync until SIGTERM/SIGINT, then a console answer under way is finished.
-async fn run_matrix(matrix: Bot, inbound: mxbot_common::dispatch::Inbound) -> Result<()> {
-    let matrix_sync_handle = tokio::spawn({
-        let matrix = matrix.clone();
-        async move { mxbot_common::sync::sync_forever_with(&matrix.client, || {}).await }
-    });
-
-    tokio::select! {
-        () = mxbot_common::sync::shutdown_signal() => {
-            // a console answer under way is finished, as Bot::run does
-            inbound.drain(mxbot_common::sync::STOP_GRACE).await;
-            Ok(())
-        }
-        res = matrix_sync_handle => {
-            match res {
-                Ok(()) => Err(anyhow::anyhow!("Matrix sync task exited unexpectedly")),
-                Err(e) => Err(anyhow::anyhow!("Matrix sync task panicked: {e}")),
-            }
-        }
-    }
+/// The Matrix sync until SIGTERM/SIGINT ([`Bot::run`]): the sync stops between two batches,
+/// then a console answer under way is finished. A token the homeserver rejects ends it with
+/// that as the error.
+async fn run_matrix(matrix: Bot) -> Result<()> {
+    matrix.run().await
 }
 
 /// Drives Telegram update ingestion forever: resolves the target channel,

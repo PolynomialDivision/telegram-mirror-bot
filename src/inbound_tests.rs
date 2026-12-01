@@ -186,7 +186,7 @@ async fn the_matrix_side_syncs_and_reconnects_after_a_failed_sync() {
         .mount(mirror.server.server().server())
         .await;
     let before = syncs(&mirror.server).await;
-    let running = tokio::spawn(run_matrix(mirror.bot.clone(), mirror.inbound.clone()));
+    let running = tokio::spawn(run_matrix(mirror.bot.clone()));
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     // the failed request, then at least two of the reconnected loop
     while syncs(&mirror.server).await < before + 3 {
