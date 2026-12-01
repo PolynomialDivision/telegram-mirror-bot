@@ -730,3 +730,85 @@ async fn a_deletion_while_the_homeserver_is_away_or_across_a_restart_goes_once_i
     expected.sort();
     assert_eq!(redacted, expected);
 }
+
+/// Rollback: the image before reads the outbox file with edits and redactions waiting (its row
+/// has no `of`; serde passes over it). An edit queued after its message went out is a whole
+/// edit there (the image before sends it as it is); a redaction not aimed yet names no event
+/// (the image before gives it up instead of taking away another message).
+#[tokio::test]
+async fn the_image_before_reads_the_outbox_with_edits_and_deletions_waiting() {
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct FileBefore {
+        version: u32,
+        next_id: u64,
+        rows: Vec<RowBefore>,
+    }
+    // the outbox row as the image before knows it
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct RowBefore {
+        id: u64,
+        key: String,
+        room: String,
+        event_type: String,
+        content: Option<serde_json::Value>,
+        #[serde(default)]
+        file: Option<serde_json::Value>,
+        txn: String,
+        state: String,
+        attempts: u32,
+        created_at: u64,
+        next_try_at: u64,
+        #[serde(default)]
+        done_at: Option<u64>,
+        #[serde(default)]
+        event_id: Option<String>,
+        #[serde(default)]
+        last_error: Option<String>,
+        #[serde(default)]
+        meta: serde_json::Value,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        follow_up: bool,
+        #[serde(default)]
+        acked: bool,
+    }
+    let m = mirror().await;
+    let outbox = m.outbox(ON).await;
+    m.post(&outbox, 7, None, Some("seven"), ON).await;
+    m.deliver(&outbox).await;
+    m.away.set(true);
+    m.post(&outbox, 8, None, Some("eight"), ON).await;
+    m.deliver(&outbox).await;
+    let ledger = mirrored(CHANNEL, &outbox);
+    follow_edit(&ledger, edited(7, later(), Some("seven!")), ON, no_download)
+        .await
+        .unwrap();
+    follow_deletion(&ledger, &[8], ON).await.unwrap();
+    let raw = std::fs::read_to_string(m.dir.join("telegram-outbox.json")).unwrap();
+    let before: FileBefore = serde_json::from_str(&raw).unwrap();
+    assert_eq!(before.version, 1);
+    let edit = before
+        .rows
+        .iter()
+        .find(|r| r.key == format!("tg:7:text/edit/{}:{A}", later_key(&raw)))
+        .unwrap();
+    assert_eq!(
+        edit.content.as_ref().unwrap()["m.relates_to"]["event_id"],
+        "$sent-1"
+    );
+    let redaction = before
+        .rows
+        .iter()
+        .find(|r| r.event_type == "m.room.redaction" && r.room == A)
+        .unwrap();
+    assert!(redaction.content.as_ref().unwrap().get("redacts").is_none());
+}
+
+/// The revision in the key of the edit queued in `raw`.
+fn later_key(raw: &str) -> String {
+    let at = raw.find("text/edit/").unwrap() + "text/edit/".len();
+    raw[at..].chars().take_while(char::is_ascii_digit).collect()
+}
