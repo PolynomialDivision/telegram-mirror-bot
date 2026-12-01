@@ -22,6 +22,7 @@ use mxbot_common::{
     matrix_sdk::{ruma::OwnedRoomId, Client},
     media,
     outbox::{json::JsonStore, Outbox, Outgoing},
+    persist::{IfDamaged, JsonFile, NotSaved},
     retry::Backoff,
     supervise::{report, supervise, supervise_ticking, Alive},
     Bot,
@@ -267,67 +268,38 @@ fn spawn_sender_pool(
 
 // ── Last-ID persistence ───────────────────────────────────────────────────────
 
-/// The last mirrored message ID, in `store/last_message_id` (the number as text).
+/// The last mirrored message ID, in `store/last_message_id` (the number as text, which is
+/// JSON). A file that is not a number is moved aside and counts as a first run, like no file.
 #[derive(Clone)]
 struct LastId {
-    path: PathBuf,
+    file: JsonFile<i32>,
 }
 
 impl LastId {
     async fn open(path: impl Into<PathBuf>) -> Result<Self> {
-        Ok(Self { path: path.into() })
+        Ok(Self {
+            file: JsonFile::open(path, IfDamaged::Quarantine).await?,
+        })
     }
 
-    /// The last mirrored message ID; 0 when nothing was mirrored yet.
+    /// The last mirrored message ID; 0 when nothing was mirrored yet (also for a negative one,
+    /// which no channel has).
     async fn get(&self) -> i32 {
-        read_last_id(&self.path).await
+        self.file.read(|id| *id).max(0)
     }
 
-    /// Remember `id` as mirrored.
+    /// Remember `id` as mirrored. A failed save is logged: the next one carries it.
     async fn set(&self, id: i32) {
-        write_last_id(&self.path, id).await;
-    }
-}
-
-/// The last mirrored message ID; 0 when nothing was mirrored yet (no file). A file that
-/// cannot be read or parsed is reported, since 0 means "first run" (history_limit backfill).
-async fn read_last_id(path: &std::path::Path) -> i32 {
-    match fs::read_to_string(path).await {
-        Ok(text) => parse_last_id(&text).unwrap_or_else(|| {
-            warn!(?path, content = %text.trim(), "Unreadable last_message_id: treating as first run");
-            0
-        }),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-        Err(e) => {
-            warn!(?path, "Failed to read last_message_id: {e}: treating as first run");
-            0
-        }
+        self.file
+            .change(|last| *last = id)
+            .await
+            .unwrap_or_else(NotSaved::logged);
     }
 }
 
 /// Channel message IDs only grow: one at or below the last mirrored ID was sent already.
 fn is_new_message(msg_id: i32, last_forwarded: i32) -> bool {
     msg_id > last_forwarded
-}
-
-fn parse_last_id(text: &str) -> Option<i32> {
-    text.trim().parse().ok().filter(|id| *id >= 0)
-}
-
-/// Persist the last mirrored ID atomically (temporary file plus rename): a crash mid-write
-/// must not leave an empty file, which would read as a first run and repost the history.
-async fn write_last_id(path: &std::path::Path, id: i32) {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let result = async {
-        fs::write(&tmp, id.to_string()).await?;
-        fs::rename(&tmp, path).await
-    }
-    .await;
-    if let Err(e) = result {
-        warn!("Failed to persist last_message_id: {e}");
-    }
 }
 
 // ── History backfill ──────────────────────────────────────────────────────────
@@ -1069,24 +1041,21 @@ mod tests {
         assert_eq!(link_target("http://x.y"), "http://x.y");
     }
 
-    #[test]
-    fn last_id_parsing_rejects_garbage() {
-        assert_eq!(parse_last_id("42\n"), Some(42));
-        assert_eq!(parse_last_id(""), None);
-        assert_eq!(parse_last_id("-1"), None);
-        assert_eq!(parse_last_id("4x"), None);
-    }
-
     #[tokio::test]
     async fn last_id_is_written_atomically_and_read_back() {
         let dir = std::env::temp_dir().join(format!("tg-mirror-last-id-{}", std::process::id()));
         fs::create_dir_all(&dir).await.unwrap();
         let path = dir.join("last_message_id");
-        assert_eq!(read_last_id(&path).await, 0);
-        write_last_id(&path, 7).await;
-        write_last_id(&path, 12).await;
-        assert_eq!(read_last_id(&path).await, 12);
-        assert!(!dir.join("last_message_id.tmp").exists());
+        let last = LastId::open(&path).await.unwrap();
+        assert_eq!(last.get().await, 0);
+        last.set(7).await;
+        last.set(12).await;
+        assert_eq!(LastId::open(&path).await.unwrap().get().await, 12);
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["last_message_id"], "no temporary file left");
         fs::remove_dir_all(&dir).await.unwrap();
     }
 
@@ -1116,6 +1085,26 @@ mod tests {
         let last = LastId::open(&path).await.unwrap();
         assert_eq!(last.get().await, 4712);
         assert!(!is_new_message(4712, last.get().await));
+        fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    /// Rollback: the image before this one reads the file this one writes (its reader, from
+    /// before `JsonFile`: the trimmed text as a number, 0 and up).
+    #[tokio::test]
+    async fn the_image_before_reads_the_last_id_this_one_writes() {
+        fn parse_last_id_before(text: &str) -> Option<i32> {
+            text.trim().parse().ok().filter(|id| *id >= 0)
+        }
+        let dir = std::env::temp_dir().join(format!("tg-mirror-rollback-{}", std::process::id()));
+        fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("last_message_id");
+        let last = LastId::open(&path).await.unwrap();
+        for id in [1, 4712, i32::MAX] {
+            last.set(id).await;
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(parse_last_id_before(&text), Some(id));
+            assert_eq!(text, id.to_string(), "the same bytes as before");
+        }
         fs::remove_dir_all(&dir).await.unwrap();
     }
 
