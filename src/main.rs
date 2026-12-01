@@ -1476,6 +1476,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The contents the homeserver received, in order: (room, content).
+    async fn contents_of(server: &MatrixMockServer) -> Vec<(String, serde_json::Value)> {
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "PUT" && r.url.path().contains("/send/"))
+            .map(|r| {
+                let room = r.url.path().split('/').nth(5).unwrap_or_default();
+                (
+                    room.replace("%21", "!").replace("%3A", ":"),
+                    serde_json::from_slice(&r.body).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// Uploads answered with `mxc://example.org/upload`.
+    async fn accept_uploads(server: &MatrixMockServer) {
+        server
+            .mock_authenticated_media_config()
+            .ok_default()
+            .mount()
+            .await;
+        server
+            .mock_upload()
+            .ok(mxbot_common::matrix_sdk::ruma::mxc_uri!(
+                "mxc://example.org/upload"
+            ))
+            .mount()
+            .await;
+    }
+
+    fn picture() -> PreparedMedia {
+        PreparedMedia::new("photo.jpg".into(), mime::IMAGE_JPEG, vec![0xff, 0xd8, 1, 2])
+    }
+
+    #[tokio::test]
+    async fn a_picture_and_its_caption_are_two_events_in_each_room() {
+        let dir = std::env::temp_dir().join(format!("tg-outbox-caption-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (server, client, _) = homeserver(Arc::default()).await;
+        accept_uploads(&server).await;
+        let outbox = outbox(&dir).with_files(dir.join("files"));
+        let media = Message::file(Arc::new(picture().attachment()));
+        let caption = text_message("Look", Some(&vec![bold(0, 4)])).unwrap();
+        queue(&outbox, 3, Some(&media), Some(&caption)).await;
+        outbox.deliver(&client).await.unwrap();
+        let sent = contents_of(&server).await;
+        let described: Vec<(&str, &str, &str)> = sent
+            .iter()
+            .map(|(room, c)| {
+                (
+                    room.as_str(),
+                    c["msgtype"].as_str().unwrap(),
+                    c["body"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            described,
+            [
+                (A, "m.image", "photo.jpg"),
+                (A, "m.text", "Look"),
+                (B, "m.image", "photo.jpg"),
+                (B, "m.text", "Look")
+            ]
+        );
+        assert_eq!(sent[0].1["url"], "mxc://example.org/upload");
+        assert!(sent[0].1.get("filename").is_none());
+        assert_eq!(sent[1].1["formatted_body"], "<strong>Look</strong>");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_message_is_media_then_text_in_each_room() {
         let text = text_message("caption", None).unwrap();
