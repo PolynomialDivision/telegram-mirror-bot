@@ -300,7 +300,8 @@ fn is_terminal_telegram_error(err: &InvocationError) -> bool {
 /// and supervised here. If it ever exits, that is logged instead of silently
 /// vanishing, and the closed `updates` channel is what lets
 /// [`InvocationError::Dropped`] surface to callers so they know to reconnect.
-/// A panic in the transport layer ends the bot (panic = "abort", Cargo.toml).
+/// A panic in the transport layer ends this task the same way (Rust prints the panic
+/// instead of the line below).
 fn spawn_sender_pool(
     session: &Arc<SqliteSession>,
     api_id: i32,
