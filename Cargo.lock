@@ -391,9 +391,9 @@ dependencies = [
 
 [[package]]
 name = "bytesize"
-version = "2.7.1"
+version = "2.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac67ff1000c03f82c4c6b3db26c458965099a0f31a68125dcb386c93613c923a"
+checksum = "91f31660ea130ce1816a0025f078cc9805aa40e6d4bf9e6f464effaea7c4c6fc"
 
 [[package]]
 name = "cast"
@@ -1504,7 +1504,7 @@ dependencies = [
 [[package]]
 name = "house-directory"
 version = "0.1.0"
-source = "git+https://github.com/PolynomialDivision/mxbot-common#14c5448911022d4cf781721627203d6b5809c95c"
+source = "git+https://github.com/PolynomialDivision/mxbot-common#ad3c44aac8afcf7d93fb1ae7b3fe3454e4124231"
 dependencies = [
  "anyhow",
  "ruma",
@@ -2700,7 +2700,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "mxbot-common"
 version = "0.2.0"
-source = "git+https://github.com/PolynomialDivision/mxbot-common#14c5448911022d4cf781721627203d6b5809c95c"
+source = "git+https://github.com/PolynomialDivision/mxbot-common#ad3c44aac8afcf7d93fb1ae7b3fe3454e4124231"
 dependencies = [
  "anyhow",
  "bytemuck",
