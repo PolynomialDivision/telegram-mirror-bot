@@ -378,6 +378,7 @@ async fn backfill(
     history_limit: usize,
     last: &LastId,
     mirroring: Mirroring,
+    versions: &Versions,
 ) -> Result<()> {
     let is_first_run = last_id == 0;
 
@@ -426,13 +427,14 @@ async fn backfill(
         // Reverse: send oldest first
         batch.reverse();
         for msg in &batch {
+            versions.read(msg);
             forward_message(tg, matrix, ledger, msg, mirroring).await;
             last.set(msg.id()).await;
         }
         info!("Backfill complete");
     }
     for msg in edited.iter().rev() {
-        edit_message(tg, ledger, msg, last_id, mirroring).await;
+        edit_message(tg, ledger, msg, last_id, mirroring, versions).await;
     }
     Ok(())
 }
@@ -611,6 +613,50 @@ fn media_dimensions(data: &[u8]) -> (u32, u32) {
         .unwrap_or((0, 0))
 }
 
+/// How many messages [`Versions`] remembers.
+const VERSIONS_KEPT: usize = 500;
+
+/// The version of each Telegram message forwarded in this run that its messages in Matrix were
+/// made from: the time of its last edit then, or of its post (Unix seconds). The time a row
+/// was queued at does not say it: a file takes its time to download, and an edit made
+/// meanwhile is newer than what was queued after it. Not kept over a restart (the time a row
+/// was queued at decides then, as before), and only for the last [`VERSIONS_KEPT`] messages.
+#[derive(Default)]
+struct Versions(std::sync::Mutex<std::collections::BTreeMap<i32, i64>>);
+
+impl Versions {
+    /// `msg` is forwarded as it is now.
+    fn read(&self, msg: &TgMessage) {
+        self.note(
+            msg.id(),
+            msg.edit_date().unwrap_or_else(|| msg.date()).timestamp(),
+        );
+    }
+
+    fn note(&self, msg_id: i32, as_of: i64) {
+        let mut versions = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        versions.insert(msg_id, as_of);
+        while versions.len() > VERSIONS_KEPT {
+            versions.pop_first();
+        }
+    }
+
+    fn of(&self, msg_id: i32) -> Option<i64> {
+        let versions = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        versions.get(&msg_id).copied()
+    }
+}
+
+/// Whether `row` shows the Telegram message as it is since `edited` already: its messages were
+/// made from that version or a newer one, or, where this run does not know the version, the
+/// row was queued after the edit.
+fn shows_edit(row: &Row, edited: &Edited) -> bool {
+    match edited.shown {
+        Some(as_of) => as_of >= edited.at,
+        None => row.created_at > u64::try_from(edited.at).unwrap_or(0),
+    }
+}
+
 /// Forward one Telegram message (text and/or media) to all broadcast rooms: into the
 /// outbox, which posts it (`deliver_forever`) and keeps it on disk until then, so a homeserver
 /// that is away, or a restart, loses nothing. A part that waits holds the parts behind it in
@@ -663,13 +709,16 @@ struct Edited {
     at: i64,
     /// Its text (plain, HTML), if it has one.
     text: Option<(String, String)>,
+    /// The version its messages in Matrix were made from ([`Versions`]), if this run
+    /// forwarded it.
+    shown: Option<i64>,
 }
 
 /// Follow `edited` in the Matrix rooms, when edits are followed: each message mirrored of it
-/// that was queued before the edit is edited to the new version (quietly, through the outbox:
-/// it waits for the homeserver and survives a restart), each once per edit. `download` fetches
-/// its file, only when one of its messages is a file. How many edits were queued; nothing for a
-/// message the bot does not know (any more).
+/// that shows an older version ([`shows_edit`]) is edited to the new one (quietly, through the
+/// outbox: it waits for the homeserver and survives a restart), each once per edit. `download`
+/// fetches its file, only when one of its messages is a file. How many edits were queued;
+/// nothing for a message the bot does not know (any more).
 async fn follow_edit<F, Fut>(
     ledger: &Mirrored,
     edited: Edited,
@@ -709,8 +758,7 @@ where
     let text = edited.text.as_ref();
     ledger
         .queue_edits(&source, &revision, |part, row| {
-            // queued after the edit: it shows this version already
-            if row.created_at > u64::try_from(edited.at).unwrap_or(0) {
+            if shows_edit(row, &edited) {
                 return None;
             }
             match part {
@@ -750,6 +798,7 @@ async fn edit_message(
     msg: &TgMessage,
     last_forwarded: i32,
     mirroring: Mirroring,
+    versions: &Versions,
 ) {
     if msg.edit_hide() || is_new_message(msg.id(), last_forwarded) {
         return;
@@ -762,6 +811,7 @@ async fn edit_message(
         id: msg_id,
         at: at.timestamp(),
         text: format_message(msg.text(), msg.fmt_entities()),
+        shown: versions.of(msg_id),
     };
     let media = msg.media();
     let download = || async {
@@ -986,6 +1036,7 @@ async fn run_telegram_bridge(
     // interval; reconnects and stream errors are failed rounds (they tick once each, and a
     // run of them longer than TELEGRAM_ALIVE_WITHIN is unhealthy as before).
     alive.expect_every(TELEGRAM_TICK_INTERVAL);
+    let versions = Versions::default();
 
     'reconnect: loop {
         let channel_peer = loop {
@@ -1036,6 +1087,7 @@ async fn run_telegram_bridge(
             history_limit,
             &last,
             mirroring,
+            &versions,
         )
         .await
         {
@@ -1099,6 +1151,7 @@ async fn run_telegram_bridge(
                         direction = "telegram->matrix",
                         "Forwarding message"
                     );
+                    versions.read(&msg);
                     forward_message(&tg, &matrix, &ledger, &msg, mirroring).await;
                     last.set(msg_id).await;
                     last_forwarded = msg_id;
@@ -1109,7 +1162,7 @@ async fn run_telegram_bridge(
                     if msg.outgoing() || msg.peer_id() != channel_peer_id {
                         continue;
                     }
-                    edit_message(&tg, &ledger, &msg, last_forwarded, mirroring).await;
+                    edit_message(&tg, &ledger, &msg, last_forwarded, mirroring, &versions).await;
                     alive.ok();
                 }
                 Ok(Update::MessageDeleted(deletion)) => {

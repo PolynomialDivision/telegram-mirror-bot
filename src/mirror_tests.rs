@@ -175,6 +175,7 @@ fn edited(id: i32, at: i64, text: Option<&str>) -> Edited {
         id,
         at,
         text: text.and_then(|t| format_message(t, None)),
+        shown: None,
     }
 }
 
@@ -274,6 +275,66 @@ async fn a_picture_and_its_caption_are_one_event_in_each_room() {
     let (media, text) = post_parts(None, hello.as_ref(), true);
     assert!(media.is_none());
     assert_eq!(text.unwrap().to_json(None)["msgtype"], "m.text");
+}
+
+#[tokio::test]
+async fn a_text_corrected_while_its_file_was_still_downloading_is_followed() {
+    let m = mirror().await;
+    let outbox = m.outbox(ON).await;
+    let ledger = mirrored(CHANNEL, &outbox);
+    // posted two minutes ago and corrected 20 s later, while its file was downloading: the bot
+    // queues what it read at first only now, later than the edit, with the old text
+    let posted = later() - 180;
+    let versions = Versions::default();
+    versions.note(7, posted);
+    m.post(&outbox, 7, None, Some("sevn"), ON).await;
+    m.deliver(&outbox).await;
+    let corrected = Edited {
+        shown: versions.of(7),
+        ..edited(7, posted + 20, Some("seven"))
+    };
+    let queued = follow_edit(&ledger, corrected, ON, no_download)
+        .await
+        .unwrap();
+    assert_eq!(queued, 2, "the old text is in both rooms: both are edited");
+    m.deliver(&outbox).await;
+    assert_eq!(
+        described(&m.sent().await[2..]),
+        [
+            row(A, "edit to seven", "$sent-1"),
+            row(B, "edit to seven", "$sent-2"),
+        ]
+    );
+
+    // read from the history after its edit (a catch-up): it shows the edit already, and so
+    // does a message this run knows no version of (a restart since) that was queued after it
+    versions.note(8, posted + 20);
+    m.post(&outbox, 8, None, Some("eight"), ON).await;
+    m.post(&outbox, 9, None, Some("nine"), ON).await;
+    m.deliver(&outbox).await;
+    for id in [8, 9] {
+        let again = Edited {
+            shown: versions.of(id),
+            ..edited(id, posted + 20, Some("the same"))
+        };
+        assert_eq!(
+            follow_edit(&ledger, again, ON, no_download).await.unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn the_versions_of_the_newest_messages_are_kept() {
+    let versions = Versions::default();
+    for id in 1..=(VERSIONS_KEPT as i32 + 2) {
+        versions.note(id, i64::from(id) * 10);
+    }
+    assert_eq!((versions.of(1), versions.of(2)), (None, None));
+    assert_eq!(versions.of(3), Some(30));
+    // forwarded again as it is after an edit: the newer version counts
+    versions.note(3, 31);
+    assert_eq!(versions.of(3), Some(31));
 }
 
 #[tokio::test]
