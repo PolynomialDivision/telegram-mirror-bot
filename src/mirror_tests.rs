@@ -337,6 +337,46 @@ fn the_versions_of_the_newest_messages_are_kept() {
     assert_eq!(versions.of(3), Some(31));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_failed_catch_up_is_tried_again_before_the_bot_listens() {
+    let mut backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(120));
+    let mut calls = 0;
+    let mut heard = Vec::new();
+    let caught_up = retried(
+        5,
+        &mut backoff,
+        || {
+            calls += 1;
+            let fails = calls < 3;
+            async move {
+                match fails {
+                    true => Err(anyhow::anyhow!("history not read")),
+                    false => Ok(()),
+                }
+            }
+        },
+        |_, next| heard.push(next.is_some()),
+    )
+    .await;
+    assert!(caught_up);
+    assert_eq!((calls, heard), (3, vec![true, true]));
+
+    // a history that cannot be read at all: given up after its tries, and said so once
+    let (mut calls, mut heard) = (0, Vec::new());
+    let caught_up = retried(
+        3,
+        &mut backoff,
+        || {
+            calls += 1;
+            async { Err(anyhow::anyhow!("history not read")) }
+        },
+        |_, next| heard.push(next.is_some()),
+    )
+    .await;
+    assert!(!caught_up);
+    assert_eq!((calls, heard), (3, vec![true, true, false]));
+}
+
 #[tokio::test]
 async fn an_edit_on_telegram_edits_each_mirrored_message_quietly_and_once() {
     let m = mirror().await;

@@ -1075,25 +1075,46 @@ async fn run_telegram_bridge(
         info!(chat = %channel, ?channel_peer_id, "Mirroring Telegram channel");
         backoff.reset();
 
-        // Catch up on anything sent while we were disconnected (also covers the very first run).
-        // A failure here is not fatal: live updates still start.
-        let last_id = last.get().await;
-        if let Err(e) = backfill(
-            &tg,
-            &channel_peer,
-            &matrix,
-            &ledger,
-            last_id,
-            history_limit,
-            &last,
-            mirroring,
-            &versions,
+        // Catch up on anything sent while we were disconnected (also covers the very first run),
+        // before listening: the first live message moves the last ID past what a failed
+        // catch-up left out, and those posts were never mirrored. So a failed one is tried
+        // again; only after BACKFILL_TRIES the bot goes on with live updates alone (a history
+        // that cannot be read must not keep the channel silent).
+        retried(
+            BACKFILL_TRIES,
+            &mut backoff,
+            || async {
+                let last_id = last.get().await;
+                backfill(
+                    &tg,
+                    &channel_peer,
+                    &matrix,
+                    &ledger,
+                    last_id,
+                    history_limit,
+                    &last,
+                    mirroring,
+                    &versions,
+                )
+                .await
+            },
+            |e, next| {
+                alive.failed(format!("backfill failed: {e}"));
+                match next {
+                    Some(delay) => {
+                        warn!(chat = %channel, "Backfill failed: {e}, trying again in {delay:?}")
+                    }
+                    None => error!(
+                        chat = %channel,
+                        "Backfill failed {BACKFILL_TRIES} times: {e}. Going on with live updates; \
+                         posts made while the bot was away may be missing"
+                    ),
+                }
+            },
         )
-        .await
-        {
-            warn!(chat = %channel, "Backfill failed: {e}, continuing with live updates only");
-            alive.failed(format!("backfill failed: {e}"));
-        }
+        .await;
+        // the delays of those tries are not the reconnect's: it starts from its first again
+        backoff.reset();
 
         let mut update_stream = match tg
             .stream_updates(
@@ -1207,6 +1228,37 @@ async fn run_telegram_bridge(
             }
         }
     }
+}
+
+/// How often the catch-up after a (re)connect is tried before the bot listens without it.
+const BACKFILL_TRIES: u32 = 5;
+
+/// `attempt` until it succeeds, `tries` times at most, with `backoff`'s delay between two.
+/// `failed` hears of each failure and the delay before the next try (none after the last).
+/// Whether it succeeded.
+async fn retried<F, Fut>(
+    tries: u32,
+    backoff: &mut Backoff,
+    mut attempt: F,
+    mut failed: impl FnMut(&anyhow::Error, Option<Duration>),
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    for tried in 1..=tries {
+        let Err(error) = attempt().await else {
+            return true;
+        };
+        if tried == tries {
+            failed(&error, None);
+            break;
+        }
+        let delay = backoff.next_delay();
+        failed(&error, Some(delay));
+        sleep(delay).await;
+    }
+    false
 }
 
 /// What the bot receives: only the shared admin console, which runs in the pipeline.
